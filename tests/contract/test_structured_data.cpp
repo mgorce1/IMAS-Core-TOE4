@@ -315,8 +315,10 @@ TEST(AosKnownDefects, AsciiAosReadWorksRightAfterThePrecedingLeaf) {
 // AoS topologies x data types, GLOBAL_OP (TO4 2.1.2 T06).
 // ===========================================================================
 // An AoS is static or dynamic only through the timebase argument of
-// al_begin_arraystruct_action ("" or "time"); a dynamic element carries its
-// own "time" leaf. The four topologies of the proposal are built from
+// al_begin_arraystruct_action; a dynamic element carries its own "time"
+// leaf. The timebase is what IMAS-Python sends without homogeneous time
+// (imas/ids_metadata.py): the AoS path from its nearest AoS parent plus
+// "/time", so "outer/time" and "inner/time". The four topologies of the proposal are built from
 // synthetic paths, so MDSplus (model tree) and Flexbuffers (no same-session
 // read) stay out, as in AosMatrix. Every innermost element writes one leaf
 // per sampled type, with values keyed on its position so a mixed-up element
@@ -331,9 +333,9 @@ inline void PrintTo(const AosTopology& t, std::ostream* os) { *os << t.name; }
 
 const AosTopology kAosTopologies[] = {
     {"StaticTopLevel", "", nullptr},
-    {"DynamicTopLevel", "time", nullptr},
-    {"StaticInDynamic", "time", ""},
-    {"DynamicInStatic", "", "time"},
+    {"DynamicTopLevel", "outer/time", nullptr},
+    {"StaticInDynamic", "outer/time", ""},
+    {"DynamicInStatic", "", "inner/time"},
 };
 
 const AosBackendCase kAosTopologyBackends[] = {
