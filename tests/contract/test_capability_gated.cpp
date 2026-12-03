@@ -281,6 +281,64 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 // ===========================================================================
+// Slice interpolation modes on every always-on backend that slices.
+// ===========================================================================
+// The real interpolation oracle (CLOSEST / PREVIOUS / LINEAR) on the seeded
+// 2-point DOUBLE signal; the refusal half is CapabilityMatrix's.
+const CapBackend kSliceBackends[] = {
+    {HDF5_BACKEND, "HDF5", /*on_disk=*/true, /*slice=*/true,
+     /*timerange=*/true, /*listpaths=*/true},
+    {MEMORY_BACKEND, "Memory", /*on_disk=*/false, /*slice=*/true,
+     /*timerange=*/false, /*listpaths=*/false},
+};
+
+class SliceInterpolation : public ::testing::TestWithParam<CapBackend> {
+protected:
+    al_contract::TempBase base_;
+    PulseId pulse_{/*database=*/"test", /*version=*/"3", /*pulse=*/12, /*run=*/0};
+    int     pctx_ = -1;
+
+    void SetUp() override {
+        const CapBackend& b = GetParam();
+        if (b.on_disk) base_.make_legacy_tree(pulse_);
+        const std::string uri = al_contract::build_uri(b.id, base_.str(), pulse_);
+        ASSERT_FALSE(uri.empty());
+        ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
+        ASSERT_TRUE(seed_signal(pctx_));
+    }
+    void TearDown() override {
+        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+    }
+
+    double slice_read(double time, int interp) {
+        int op = -1;
+        EXPECT_EQ(al_begin_slice_action(pctx_, kIds, READ_OP, time, interp, &op).code, 0);
+        double val = -1.0;
+        EXPECT_EQ(read_slice_value(op, &val).code, 0);
+        EXPECT_EQ(al_end_action(op).code, 0);
+        return val;
+    }
+};
+
+TEST_P(SliceInterpolation, Modes) {
+    // CLOSEST: nearest sample time.
+    EXPECT_EQ(slice_read(1.4, CLOSEST_INTERP), kV0);  // 1.4 nearer 1.0
+    EXPECT_EQ(slice_read(1.6, CLOSEST_INTERP), kV1);  // 1.6 nearer 2.0
+    // PREVIOUS: last sample at/below the requested time.
+    EXPECT_EQ(slice_read(1.9, PREVIOUS_INTERP), kV0);
+    EXPECT_EQ(slice_read(2.0, PREVIOUS_INTERP), kV1);
+    // LINEAR: interpolate between bracketing samples (midpoint -> mean).
+    EXPECT_EQ(slice_read(1.5, LINEAR_INTERP), (kV0 + kV1) / 2.0);
+    EXPECT_EQ(slice_read(1.25, LINEAR_INTERP), kV0 + (kV1 - kV0) / 4.0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, SliceInterpolation, ::testing::ValuesIn(kSliceBackends),
+    [](const ::testing::TestParamInfo<CapBackend>& info) {
+        return std::string(info.param.name);
+    });
+
+// ===========================================================================
 // HDF5-only positive detail: slice interpolation modes + timerange resampling.
 // ===========================================================================
 // These carry the real interpolation oracle (CLOSEST / PREVIOUS / LINEAR and the
@@ -313,16 +371,6 @@ protected:
         return val;
     }
 };
-
-TEST_F(Hdf5TimeDependent, SliceInterpolationModes) {
-    // CLOSEST: nearest sample time.
-    EXPECT_EQ(slice_read(1.4, CLOSEST_INTERP), kV0);  // 1.4 nearer 1.0
-    EXPECT_EQ(slice_read(1.6, CLOSEST_INTERP), kV1);  // 1.6 nearer 2.0
-    // PREVIOUS: last sample at/below the requested time.
-    EXPECT_EQ(slice_read(1.9, PREVIOUS_INTERP), kV0);
-    // LINEAR: interpolate between bracketing samples (midpoint -> mean).
-    EXPECT_EQ(slice_read(1.5, LINEAR_INTERP), (kV0 + kV1) / 2.0);
-}
 
 TEST_F(Hdf5TimeDependent, TimeRangeReadWithoutResampling) {
     int         op = -1;

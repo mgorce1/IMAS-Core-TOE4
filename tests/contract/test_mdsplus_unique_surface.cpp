@@ -11,7 +11,7 @@
 // tree.
 //
 // --- struct-aware slice interpolation -----------------------------------
-// HDF5's slice mode (Hdf5TimeDependent.SliceInterpolationModes,
+// HDF5's slice mode (Backends/SliceInterpolation.Modes,
 // test_capability_gated.cpp) only interpolates a single scalar leaf.
 // MDSplus's slice mode can also interpolate a whole array-of-structures
 // *element* at once: al_begin_arraystruct_action, called on a SLICE_OP
