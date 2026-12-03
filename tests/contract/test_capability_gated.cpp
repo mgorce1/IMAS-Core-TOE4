@@ -465,6 +465,116 @@ INSTANTIATE_TEST_SUITE_P(
                std::to_string(std::get<1>(info.param));
     });
 
+// ===========================================================================
+// Slice reads of a dynamic AoS.
+// ===========================================================================
+// A dynamic AoS (timebase "time", one "time" leaf per element) written with a
+// GLOBAL write; a slice read must open it with size 1 and give back the
+// element selected by the interpolation mode, with all its leaves.
+// The timebase follows IMAS-Python (imas/backends/imas_core/db_entry_helpers.py):
+// "<aos>/time" from the IDS root, overridden to "/time" in homogeneous time
+// mode, as here. A bare "time" is not what the HLI sends, and Memory's slice
+// path rejects it (memory_backend.cpp:702 strips the AoS prefix).
+constexpr const char* kDynAos = "slices";
+constexpr const char* kDynAosTimebase = "/time";
+
+struct DynAosElement {
+    double              val;
+    std::vector<double> arr;
+};
+
+const DynAosElement kDynElements[2] = {{10.0, {1.0, 2.0, 3.0}}, {20.0, {5.0, 6.0, 7.0}}};
+
+class SliceDynamicAos : public ::testing::TestWithParam<CapBackend> {
+protected:
+    al_contract::TempBase base_;
+    PulseId pulse_{/*database=*/"test", /*version=*/"3", /*pulse=*/12, /*run=*/0};
+    int     pctx_ = -1;
+
+    void SetUp() override {
+        const CapBackend& b = GetParam();
+        if (b.on_disk) base_.make_legacy_tree(pulse_);
+        const std::string uri = al_contract::build_uri(b.id, base_.str(), pulse_);
+        ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
+        int op = -1;
+        ASSERT_EQ(al_begin_global_action(pctx_, kIds, "", WRITE_OP, &op).code, 0);
+        int ht = 1;
+        AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
+        double tt[2] = {kT0, kT1};
+        int tsh[1] = {2};
+        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, tt, DOUBLE_DATA, 1, tsh));
+        int size = 2;
+        int aos = -1;
+        AL_ASSERT_OK(al_begin_arraystruct_action(op, kDynAos, kDynAosTimebase, &size, &aos));
+        const double times[2] = {kT0, kT1};
+        for (int i = 0; i < 2; ++i) {
+            AL_EXPECT_OK(al_contract::write_data<double>(aos, "time", {}, {times[i]}));
+            AL_EXPECT_OK(al_contract::write_data<double>(aos, "val", {}, {kDynElements[i].val}));
+            AL_EXPECT_OK(al_contract::write_data<double>(aos, "arr", {3}, kDynElements[i].arr));
+            if (i == 0) AL_EXPECT_OK(al_iterate_over_arraystruct(aos, 1));
+        }
+        AL_EXPECT_OK(al_end_action(aos));
+        AL_ASSERT_OK(al_end_action(op));
+    }
+    void TearDown() override {
+        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+    }
+
+    // Slice-read the AoS; returns its reported size and the single element.
+    int slice(double time, int interp, double* elt_time, DynAosElement* elt) {
+        int op = -1;
+        EXPECT_EQ(al_begin_slice_action(pctx_, kIds, READ_OP, time, interp, &op).code, 0);
+        int size = -1;
+        int aos = -1;
+        AL_EXPECT_OK(al_begin_arraystruct_action(op, kDynAos, kDynAosTimebase, &size, &aos));
+        if (size >= 1) {
+            std::vector<int> shape;
+            std::vector<double> v;
+            AL_EXPECT_OK(al_contract::read_data<double>(aos, "time", 0, &shape, &v));
+            *elt_time = v.empty() ? -1.0 : v[0];
+            AL_EXPECT_OK(al_contract::read_data<double>(aos, "val", 0, &shape, &v));
+            elt->val = v.empty() ? -1.0 : v[0];
+            AL_EXPECT_OK(al_contract::read_data<double>(aos, "arr", 1, &shape, &elt->arr));
+        }
+        if (aos != 0) al_end_action(aos);
+        EXPECT_EQ(al_end_action(op).code, 0);
+        return size;
+    }
+};
+
+TEST_P(SliceDynamicAos, ClosestAndPreviousSelectTheWholeElement) {
+    const struct {
+        double time;
+        int    interp;
+        int    want;
+    } cases[] = {{1.4, CLOSEST_INTERP, 0}, {1.6, CLOSEST_INTERP, 1},
+                 {1.9, PREVIOUS_INTERP, 0}, {2.0, PREVIOUS_INTERP, 1}};
+    for (const auto& c : cases) {
+        double et = -1.0;
+        DynAosElement e{};
+        const std::string where = "t=" + std::to_string(c.time) + " interp=" + std::to_string(c.interp);
+        EXPECT_EQ(slice(c.time, c.interp, &et, &e), 1) << where << " AoS size";
+        EXPECT_EQ(et, c.want == 0 ? kT0 : kT1) << where << " element time";
+        EXPECT_EQ(e.val, kDynElements[c.want].val) << where << " val";
+        EXPECT_EQ(e.arr, kDynElements[c.want].arr) << where << " arr";
+    }
+}
+
+TEST_P(SliceDynamicAos, LinearInterpolatesEveryLeaf) {
+    double et = -1.0;
+    DynAosElement e{};
+    EXPECT_EQ(slice(1.5, LINEAR_INTERP, &et, &e), 1) << "AoS size";
+    EXPECT_EQ(et, 1.5) << "element time";
+    EXPECT_EQ(e.val, 15.0) << "val";
+    EXPECT_EQ(e.arr, (std::vector<double>{3.0, 4.0, 5.0})) << "arr";
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, SliceDynamicAos, ::testing::ValuesIn(kSliceBackends),
+    [](const ::testing::TestParamInfo<CapBackend>& info) {
+        return std::string(info.param.name);
+    });
+
 // ---------------------------------------------------------------------------
 // HDF5 LINEAR slice of a COMPLEX signal — KNOWN DEFECT (decision D2).
 // ---------------------------------------------------------------------------

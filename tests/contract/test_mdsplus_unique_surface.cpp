@@ -11,10 +11,10 @@
 // tree.
 //
 // --- struct-aware slice interpolation -----------------------------------
-// HDF5's slice mode (Backends/SliceInterpolation.Modes,
-// test_capability_gated.cpp) only interpolates a single scalar leaf.
-// MDSplus's slice mode can also interpolate a whole array-of-structures
-// *element* at once: al_begin_arraystruct_action, called on a SLICE_OP
+// HDF5 and Memory also interpolate a whole dynamic AoS element in a LINEAR
+// slice (Backends/SliceDynamicAos.*, test_capability_gated.cpp, synthetic
+// paths). On MDSplus, with real DD paths, the same request goes through a
+// separate code path: al_begin_arraystruct_action, called on a SLICE_OP
 // operation context whose target path is a real DD-conformant dynamic AOS,
 // reaches MDSplusBackend::readSliceApd (src/mdsplus/mdsplus_backend.cpp:3359)
 // instead of the plain-leaf MDSplusBackend::readSlice. For LINEAR_INTERP with
