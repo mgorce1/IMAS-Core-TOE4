@@ -28,8 +28,10 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <complex>
 #include <cstdlib>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using al_contract::BackendCase;
@@ -48,14 +50,14 @@ constexpr const char* kIds = "magnetics";
 // for ordinary fields; AOS content is read via the same field read/write path
 // so the same refusal applies.
 // ASCII is a KnownDefect, not a plain refusal: al_begin_arraystruct_action's
-// READ side always reports size 0, for any AOS, regardless of what was
-// written — confirmed empirically and traced to AsciiBackend::beginAction
-// (READ_OP) consuming the *entire* file into a random-access lookup map
-// (`curcontent_map`, ascii_backend.cpp:213-235) before returning, which
-// leaves the sequential stream position at EOF. beginReadArraystructAction's
-// AOS-size lookup (ascii_backend.cpp:656-682) depends on that same sequential
-// position via `getline`, so it always finds nothing. See AosKnownDefects
-// below for the paired DISABLED_/tripwire.
+// READ side reports size 0 unless the previous read was the leaf written
+// right before the AOS. AsciiBackend::beginAction (READ_OP) indexes the whole
+// file into `curcontent_map` (ascii_backend.cpp:213-235) and leaves the stream
+// at EOF; a leaf read seeks through that map and stops right after the leaf,
+// but beginArraystructAction (ascii_backend.cpp:656-682) ignores the map and
+// only checks the next line of the stream. Reading an AOS first, as this
+// fixture does, therefore always gets 0. See AosKnownDefects below for the
+// paired DISABLED_/tripwire.
 // MDSplus is a Divergence, not a defect (issue #14): unlike every other
 // backend here, it resolves paths against a real DD-baked model tree, so
 // this fixture's synthetic field names ("elements"/"val", "outer"/"inner")
@@ -250,7 +252,9 @@ INSTANTIATE_TEST_SUITE_P(
 // ASCII AOS-read known defect (decision D2): correct-contract DISABLED_ test
 // paired with a current-behavior tripwire.
 // ---------------------------------------------------------------------------
-int ascii_aos_read_reported_size() {
+// With read_preceding_leaf, the leaf written right before the AOS is read
+// first, which puts ASCII's stream on the AOS header line.
+int ascii_aos_read_reported_size(bool read_preceding_leaf) {
     al_contract::TempBase base;
     PulseId pulse{"test", "3", 12, 0};
     base.make_legacy_tree(pulse);
@@ -260,6 +264,7 @@ int ascii_aos_read_reported_size() {
 
     int op = -1;
     EXPECT_EQ(al_begin_global_action(pctx, kIds, "", WRITE_OP, &op).code, 0);
+    EXPECT_EQ(al_contract::write_data<int>(op, "lead", {}, {7}).code, 0);
     int size = 3;
     int aos = -1;
     EXPECT_EQ(al_begin_arraystruct_action(op, "elements", "", &size, &aos).code, 0);
@@ -272,6 +277,10 @@ int ascii_aos_read_reported_size() {
 
     int rop = -1;
     EXPECT_EQ(al_begin_global_action(pctx, kIds, "", READ_OP, &rop).code, 0);
+    if (read_preceding_leaf) {
+        std::vector<int> shape, lead;
+        EXPECT_EQ(al_contract::read_data<int>(rop, "lead", 0, &shape, &lead).code, 0);
+    }
     int rsize = -1;
     int raos = -1;
     al_begin_arraystruct_action(rop, "elements", "", &rsize, &raos);
@@ -282,18 +291,207 @@ int ascii_aos_read_reported_size() {
 }
 
 TEST(AosKnownDefects, DISABLED_AsciiAosReadReportsWrittenSize) {
-    EXPECT_EQ(ascii_aos_read_reported_size(), 3)
-        << "reading an AOS back must report the size that was written";
+    EXPECT_EQ(ascii_aos_read_reported_size(/*read_preceding_leaf=*/false), 3)
+        << "reading an AOS back must report the size that was written, "
+           "whatever was read before it";
 }
 
 TEST(AosKnownDefects, AsciiAosReadCurrentlyReportsZero) {
-    EXPECT_EQ(ascii_aos_read_reported_size(), 0)
-        << "AsciiBackend now reports the correct AOS size on read — enable "
+    EXPECT_EQ(ascii_aos_read_reported_size(/*read_preceding_leaf=*/false), 0)
+        << "AsciiBackend now reports the correct AOS size when the AOS is the "
+           "first read — enable "
            "AosKnownDefects.DISABLED_AsciiAosReadReportsWrittenSize "
-           "(ascii_backend.cpp's READ_OP setup consumes the whole stream "
-           "into curcontent_map before beginReadArraystructAction's "
-           "sequential lookup ever runs)";
+           "(beginArraystructAction only checks the next stream line, "
+           "ignoring curcontent_map)";
 }
+
+// The defect's boundary: right after the leaf that precedes it in the file,
+// the AOS reads back correctly (EquilibriumSeedMatrix/ASCII relies on this).
+TEST(AosKnownDefects, AsciiAosReadWorksRightAfterThePrecedingLeaf) {
+    EXPECT_EQ(ascii_aos_read_reported_size(/*read_preceding_leaf=*/true), 3);
+}
+
+// ===========================================================================
+// AoS topologies x data types, GLOBAL_OP (TO4 2.1.2 T06).
+// ===========================================================================
+// An AoS is static or dynamic only through the timebase argument of
+// al_begin_arraystruct_action ("" or "time"); a dynamic element carries its
+// own "time" leaf. The four topologies of the proposal are built from
+// synthetic paths, so MDSplus (model tree) and Flexbuffers (no same-session
+// read) stay out, as in AosMatrix. Every innermost element writes one leaf
+// per sampled type, with values keyed on its position so a mixed-up element
+// or a transposed array fails.
+struct AosTopology {
+    const char* name;
+    const char* outer_timebase;
+    const char* inner_timebase;  // nullptr: no nested AoS
+};
+
+inline void PrintTo(const AosTopology& t, std::ostream* os) { *os << t.name; }
+
+const AosTopology kAosTopologies[] = {
+    {"StaticTopLevel", "", nullptr},
+    {"DynamicTopLevel", "time", nullptr},
+    {"StaticInDynamic", "time", ""},
+    {"DynamicInStatic", "", "time"},
+};
+
+const AosBackendCase kAosTopologyBackends[] = {
+    {HDF5_BACKEND, "HDF5", /*on_disk=*/true, AosExpect::RoundTrip},
+    {MEMORY_BACKEND, "Memory", /*on_disk=*/false, AosExpect::RoundTrip},
+    {ASCII_BACKEND, "ASCII", /*on_disk=*/true, AosExpect::RoundTrip},
+};
+
+constexpr int kTopoOuter = 2;
+constexpr int kTopoInner = 2;
+constexpr int kLeadValue = 7;
+
+bool is_dynamic(const char* timebase) { return timebase[0] != '\0'; }
+
+double element_time(int key) { return 0.5 * (key + 1); }
+
+// One leaf per sampled type: INTEGER 0-D, DOUBLE 2-D, COMPLEX 1-D, CHAR 1-D.
+// `key` shifts the synthetic values so each element holds distinct data.
+template <class T>
+std::vector<T> keyed_buffer(int key, std::size_t n) {
+    std::vector<T> v;
+    for (std::size_t i = 0; i < n; ++i) {
+        v.push_back(al_contract::synth_value<T>(static_cast<std::size_t>(key) * 50 + i));
+    }
+    return v;
+}
+
+void write_typed_leaves(int ctx, int key) {
+    const std::vector<int> d2 = al_contract::shape_for_rank(2);
+    AL_EXPECT_OK(al_contract::write_data<int>(ctx, "i0", {}, keyed_buffer<int>(key, 1)));
+    AL_EXPECT_OK(al_contract::write_data<double>(
+        ctx, "d2", d2, keyed_buffer<double>(key, al_contract::element_count(d2))));
+    AL_EXPECT_OK(al_contract::write_data<std::complex<double>>(
+        ctx, "c1", {3}, keyed_buffer<std::complex<double>>(key, 3)));
+    AL_EXPECT_OK(al_contract::write_data<char>(ctx, "s1", {4}, keyed_buffer<char>(key, 4)));
+}
+
+template <class T>
+void expect_leaf(int ctx, const char* field, int key, const std::vector<int>& shape,
+                 const std::string& where) {
+    std::vector<int> rshape;
+    std::vector<T> data;
+    AL_EXPECT_OK(al_contract::read_data<T>(ctx, field, static_cast<int>(shape.size()),
+                                           &rshape, &data))
+        << where << " " << field;
+    if (!shape.empty()) EXPECT_EQ(rshape, shape) << where << " " << field << " shape";
+    EXPECT_EQ(data, keyed_buffer<T>(key, al_contract::element_count(shape)))
+        << where << " " << field << " values";
+}
+
+void expect_typed_leaves(int ctx, int key, const std::string& where) {
+    expect_leaf<int>(ctx, "i0", key, {}, where);
+    expect_leaf<double>(ctx, "d2", key, al_contract::shape_for_rank(2), where);
+    expect_leaf<std::complex<double>>(ctx, "c1", key, {3}, where);
+    expect_leaf<char>(ctx, "s1", key, {4}, where);
+}
+
+void write_element(int ctx, const char* timebase, int key) {
+    if (is_dynamic(timebase)) {
+        AL_EXPECT_OK(al_contract::write_data<double>(ctx, "time", {}, {element_time(key)}));
+    }
+}
+
+void expect_element_time(int ctx, const char* timebase, int key, const std::string& where) {
+    if (!is_dynamic(timebase)) return;
+    std::vector<int> shape;
+    std::vector<double> data;
+    AL_EXPECT_OK(al_contract::read_data<double>(ctx, "time", 0, &shape, &data)) << where << " time";
+    EXPECT_EQ(data, std::vector<double>{element_time(key)}) << where << " time";
+}
+
+class AosTopologyMatrix
+    : public ::testing::TestWithParam<std::tuple<AosBackendCase, AosTopology>> {
+protected:
+    al_contract::TempBase base_;
+    PulseId pulse_{/*database=*/"test", /*version=*/"3", /*pulse=*/13, /*run=*/0};
+};
+
+TEST_P(AosTopologyMatrix, GlobalWriteReadsBackEveryTypedLeaf) {
+    const AosBackendCase b = std::get<0>(GetParam());
+    const AosTopology t = std::get<1>(GetParam());
+    const int pctx = open_fresh_pulse(b.id, b.on_disk, base_, pulse_);
+
+    // --- write ---------------------------------------------------------------
+    int op = -1;
+    AL_ASSERT_OK(al_begin_global_action(pctx, kIds, "", WRITE_OP, &op));
+    // ASCII finds an AoS header only on the line right after the last leaf it
+    // read (AosKnownDefects): writing and reading "lead" first lets ASCII run
+    // the four topologies, and costs nothing on the other backends.
+    AL_EXPECT_OK(al_contract::write_data<int>(op, "lead", {}, {kLeadValue}));
+    int outer_size = kTopoOuter;
+    int outer = -1;
+    AL_ASSERT_OK(al_begin_arraystruct_action(op, "outer", t.outer_timebase, &outer_size, &outer));
+    for (int oi = 0; oi < kTopoOuter; ++oi) {
+        write_element(outer, t.outer_timebase, oi);
+        if (t.inner_timebase == nullptr) {
+            write_typed_leaves(outer, oi);
+        } else {
+            int inner_size = kTopoInner;
+            int inner = -1;
+            AL_EXPECT_OK(al_begin_arraystruct_action(outer, "inner", t.inner_timebase,
+                                                     &inner_size, &inner));
+            for (int ii = 0; ii < kTopoInner; ++ii) {
+                write_element(inner, t.inner_timebase, oi * 10 + ii);
+                write_typed_leaves(inner, oi * 10 + ii);
+                if (ii + 1 < kTopoInner) AL_EXPECT_OK(al_iterate_over_arraystruct(inner, 1));
+            }
+            if (inner != 0) AL_EXPECT_OK(al_end_action(inner));
+        }
+        if (oi + 1 < kTopoOuter) AL_EXPECT_OK(al_iterate_over_arraystruct(outer, 1));
+    }
+    if (outer != 0) AL_EXPECT_OK(al_end_action(outer));
+    AL_ASSERT_OK(al_end_action(op));
+
+    // --- read ----------------------------------------------------------------
+    int rop = -1;
+    AL_ASSERT_OK(al_begin_global_action(pctx, kIds, "", READ_OP, &rop));
+    std::vector<int> lead_shape, lead;
+    AL_EXPECT_OK(al_contract::read_data<int>(rop, "lead", 0, &lead_shape, &lead));
+    EXPECT_EQ(lead, std::vector<int>{kLeadValue});
+    int router_size = 0;
+    int router = -1;
+    AL_EXPECT_OK(al_begin_arraystruct_action(rop, "outer", t.outer_timebase, &router_size, &router));
+    EXPECT_EQ(router_size, kTopoOuter) << "outer AoS size";
+    for (int oi = 0; oi < router_size && oi < kTopoOuter; ++oi) {
+        const std::string where = "outer[" + std::to_string(oi) + "]";
+        expect_element_time(router, t.outer_timebase, oi, where);
+        if (t.inner_timebase == nullptr) {
+            expect_typed_leaves(router, oi, where);
+        } else {
+            int rinner_size = 0;
+            int rinner = -1;
+            AL_EXPECT_OK(al_begin_arraystruct_action(router, "inner", t.inner_timebase,
+                                                     &rinner_size, &rinner));
+            EXPECT_EQ(rinner_size, kTopoInner) << where << " inner AoS size";
+            for (int ii = 0; ii < rinner_size && ii < kTopoInner; ++ii) {
+                const std::string iwhere = where + ".inner[" + std::to_string(ii) + "]";
+                expect_element_time(rinner, t.inner_timebase, oi * 10 + ii, iwhere);
+                expect_typed_leaves(rinner, oi * 10 + ii, iwhere);
+                if (ii + 1 < rinner_size) AL_EXPECT_OK(al_iterate_over_arraystruct(rinner, 1));
+            }
+            if (rinner != 0) al_end_action(rinner);
+        }
+        if (oi + 1 < router_size) AL_EXPECT_OK(al_iterate_over_arraystruct(router, 1));
+    }
+    if (router != 0) al_end_action(router);
+    al_end_action(rop);
+    al_close_pulse(pctx, CLOSE_PULSE);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, AosTopologyMatrix,
+    ::testing::Combine(::testing::ValuesIn(kAosTopologyBackends),
+                       ::testing::ValuesIn(kAosTopologies)),
+    [](const ::testing::TestParamInfo<std::tuple<AosBackendCase, AosTopology>>& info) {
+        return std::string(std::get<0>(info.param).name) + "_" +
+               std::get<1>(info.param).name;
+    });
 
 // ===========================================================================
 // Equilibrium seed: realistic scalar + top-level timebase array + a real
