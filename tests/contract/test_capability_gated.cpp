@@ -684,15 +684,13 @@ TEST_F(Hdf5TimeDependent, SliceReadWithoutInterpModeIsRejected) {
 // ===========================================================================
 // Slice append via UNDEFINED_TIME — KNOWN DEFECT (decision D2).
 // ===========================================================================
-// The issue calls for slice "append/replace via UNDEFINED_TIME". A correct
-// slicing backend must let repeated WRITE+UNDEFINED_TIME slices *accumulate*
-// (the header documents UNDEFINED_TIME as "append a slice"). Empirically, in
-// this build each append overwrites the previous — only the last-written slice
-// survives — regardless of UNDEFINED_TIME vs a concrete time, or where
-// homogeneous_time is written. Per D2 the correct contract is asserted (as an
-// expected-fail), never frozen as folklore; a current-behavior tripwire pins
-// today's overwrite so the xfail can't rot. Write-lifecycle ownership is
-// issue #3; the slice *contract* is pinned here.
+// The issue calls for slice "append/replace via UNDEFINED_TIME". Appending
+// works on HDF5, except for the very first put_slice on an empty IDS: the
+// next put_slice overwrites it. Measured: three put_slices on an empty IDS
+// read back {20, 30}; a GLOBAL put of t=1.0 followed by two put_slices reads
+// back {10, 20, 30}. Per D2 the correct contract is asserted (as an
+// expected-fail) with a current-behavior tripwire; the working path (put,
+// then put_slice) is pinned as a positive test.
 class Hdf5SliceAppend : public ::testing::Test {
 protected:
     al_contract::TempBase base_;
@@ -704,31 +702,30 @@ protected:
         const std::string uri = al_contract::build_uri(HDF5_BACKEND, base_.str(), pulse_);
         ASSERT_FALSE(uri.empty());
         ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
-        // Append two slices: (t=1.0 -> 10.0) then (t=2.0 -> 20.0).
-        const double t[2] = {kT0, kT1};
-        const double v[2] = {kV0, kV1};
-        for (int k = 0; k < 2; ++k) {
-            int op = -1;
-            EXPECT_EQ(al_begin_slice_action(pctx_, kIds, WRITE_OP, UNDEFINED_TIME,
-                                            UNDEFINED_INTERP, &op).code, 0);
-            if (k == 0) {
-                int ht = 1;
-                al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr);
-            }
-            int one[1] = {1};
-            al_write_data(op, kTimebase, kTimebase, const_cast<double*>(&t[k]),
-                          DOUBLE_DATA, 1, one);
-            al_write_data(op, kSignal, kTimebase, const_cast<double*>(&v[k]),
-                          DOUBLE_DATA, 1, one);
-            EXPECT_EQ(al_end_action(op).code, 0);
-        }
     }
     void TearDown() override {
         if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
     }
 
-    // Number of stored slices a no-resample timerange read finds.
-    int stored_slice_count() {
+    // One sample (t -> v) through a GLOBAL write (homogeneous time).
+    void put(double t, double v) {
+        int op = -1;
+        ASSERT_EQ(al_begin_global_action(pctx_, kIds, "", WRITE_OP, &op).code, 0);
+        write_sample(op, t, v, /*with_homog_time=*/true);
+        EXPECT_EQ(al_end_action(op).code, 0);
+    }
+
+    // One sample appended through a WRITE slice with UNDEFINED_TIME.
+    void put_slice(double t, double v, bool with_homog_time) {
+        int op = -1;
+        ASSERT_EQ(al_begin_slice_action(pctx_, kIds, WRITE_OP, UNDEFINED_TIME,
+                                        UNDEFINED_INTERP, &op).code, 0);
+        write_sample(op, t, v, with_homog_time);
+        EXPECT_EQ(al_end_action(op).code, 0);
+    }
+
+    // Every stored sample of the signal, read back with a no-resample timerange.
+    std::vector<double> stored_values() {
         int op = -1;
         double dtime = 0.0;
         int    dtime_shape = 0;
@@ -737,26 +734,55 @@ protected:
         void* buf = nullptr;
         int   size[MAXDIM] = {0};
         EXPECT_EQ(al_read_data(op, kSignal, kTimebase, &buf, DOUBLE_DATA, 1, size).code, 0);
+        std::vector<double> out;
+        if (buf != nullptr) out.assign(static_cast<double*>(buf), static_cast<double*>(buf) + size[0]);
         free(buf);
         EXPECT_EQ(al_end_action(op).code, 0);
-        return size[0];
+        return out;
+    }
+
+    // Three put_slices on an empty IDS: (1.0 -> 10), (2.0 -> 20), (3.0 -> 30).
+    void append_three_on_empty_ids() {
+        put_slice(1.0, 10.0, /*with_homog_time=*/true);
+        put_slice(2.0, 20.0, /*with_homog_time=*/false);
+        put_slice(3.0, 30.0, /*with_homog_time=*/false);
+    }
+
+private:
+    void write_sample(int op, double t, double v, bool with_homog_time) {
+        if (with_homog_time) {
+            int ht = 1;
+            AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
+        }
+        int one[1] = {1};
+        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, &t, DOUBLE_DATA, 1, one));
+        AL_EXPECT_OK(al_write_data(op, kSignal, kTimebase, &v, DOUBLE_DATA, 1, one));
     }
 };
 
-// CORRECT-CONTRACT, expected-fail (DISABLED_): both appended slices must persist.
-// Drop the DISABLED_ prefix the day append works — the suite then documents it.
-TEST_F(Hdf5SliceAppend, DISABLED_AppendedSlicesAllPersist) {
-    EXPECT_EQ(stored_slice_count(), 2)
-        << "two WRITE+UNDEFINED_TIME slices must both be readable";
+// CORRECT-CONTRACT, expected-fail (DISABLED_): every appended slice persists,
+// the first one included.
+TEST_F(Hdf5SliceAppend, DISABLED_FirstSliceOnEmptyIdsPersists) {
+    append_three_on_empty_ids();
+    EXPECT_EQ(stored_values(), (std::vector<double>{10.0, 20.0, 30.0}))
+        << "three put_slices on an empty IDS must all be readable";
 }
 
-// CURRENT-BEHAVIOR tripwire: today only the last-written slice survives. When
-// append is fixed this goes red, forcing whoever fixed it to enable the
-// correct-contract test above.
-TEST_F(Hdf5SliceAppend, OnlyLastAppendedSlicePersists_CurrentBehavior) {
-    EXPECT_EQ(stored_slice_count(), 1)
-        << "append currently overwrites; if this is now 2 the defect is fixed — "
-           "enable Hdf5SliceAppend.AppendedSlicesAllPersist";
+// CURRENT-BEHAVIOR tripwire: the first put_slice on an empty IDS is lost, the
+// following ones accumulate.
+TEST_F(Hdf5SliceAppend, FirstSliceOnEmptyIdsIsLost_CurrentBehavior) {
+    append_three_on_empty_ids();
+    EXPECT_EQ(stored_values(), (std::vector<double>{20.0, 30.0}))
+        << "the first put_slice on an empty IDS now persists — enable "
+           "Hdf5SliceAppend.DISABLED_FirstSliceOnEmptyIdsPersists";
+}
+
+// The working path: a GLOBAL put, then put_slices appending to it.
+TEST_F(Hdf5SliceAppend, PutThenPutSliceAccumulates) {
+    put(1.0, 10.0);
+    put_slice(2.0, 20.0, /*with_homog_time=*/false);
+    put_slice(3.0, 30.0, /*with_homog_time=*/false);
+    EXPECT_EQ(stored_values(), (std::vector<double>{10.0, 20.0, 30.0}));
 }
 
 }  // namespace

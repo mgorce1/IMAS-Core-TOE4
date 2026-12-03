@@ -63,8 +63,8 @@
 // mdsplus_backend.cpp:3158,3293) -- confirmed below by appending kN elements
 // one WRITE session at a time and reading every one of them back
 // independently, in contrast to HDF5's scalar slice-append defect
-// (Hdf5SliceAppend.OnlyLastAppendedSlicePersists_CurrentBehavior,
-// test_capability_gated.cpp) where only the last write survives. This is
+// (Hdf5SliceAppend.FirstSliceOnEmptyIdsIsLost_CurrentBehavior,
+// test_capability_gated.cpp) where the first append is lost. This is
 // correct MDSplus behavior, not a defect -- no xfail pairing needed.
 //
 // A different, narrower shape -- a bare top-level scalar leaf slice-appended
@@ -289,8 +289,8 @@ TEST(MdsplusTimerangeResampling, RefusedWithNoUniqueSurface) {
 // rewrite a GLOBAL write does. Confirmed below by appending kN elements one
 // session at a time and reading every one of them back independently, in
 // contrast to HDF5's scalar slice-append defect
-// (Hdf5SliceAppend.OnlyLastAppendedSlicePersists_CurrentBehavior,
-// test_capability_gated.cpp) where only the last write survives.
+// (Hdf5SliceAppend.FirstSliceOnEmptyIdsIsLost_CurrentBehavior,
+// test_capability_gated.cpp) where the first append is lost.
 class MdsplusSegmentBackedWrites : public ::testing::Test {
 protected:
     static constexpr int kN = 5;
@@ -352,8 +352,8 @@ TEST_F(MdsplusSegmentBackedWrites, AppendedElementsAllPersist) {
 
     // Every appended element must be independently retrievable by its own
     // time -- unlike HDF5's scalar slice-append defect
-    // (Hdf5SliceAppend.OnlyLastAppendedSlicePersists_CurrentBehavior), MDSplus's
-    // segment-backed AOS storage keeps all kN, not just the last.
+    // (Hdf5SliceAppend.FirstSliceOnEmptyIdsIsLost_CurrentBehavior), MDSplus's
+    // segment-backed AOS storage keeps all kN.
     for (int k = 0; k < kN; ++k) {
         int op = -1;
         AL_ASSERT_OK(al_begin_slice_action(pctx, kIds, READ_OP, t[k],
