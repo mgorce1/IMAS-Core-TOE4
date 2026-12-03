@@ -785,4 +785,177 @@ TEST_F(Hdf5SliceAppend, PutThenPutSliceAccumulates) {
     EXPECT_EQ(stored_values(), (std::vector<double>{10.0, 20.0, 30.0}));
 }
 
+// ===========================================================================
+// HDF5 slice read paths touched by #112.
+// ===========================================================================
+// #112 changed three HDF5 read paths without adding a C++ test: the
+// inhomogeneous time vector (getTimeVector, homogeneous_time = 0), the
+// second-sample read of a LINEAR slice (with a separate branch for CHAR), and
+// the cache of the per-element "_SHAPE" datasets used when array lengths
+// differ between AoS elements. These tests go through each path and check
+// the data read back.
+class Hdf5SliceReadPaths : public ::testing::Test {
+protected:
+    al_contract::TempBase base_;
+    PulseId pulse_{/*database=*/"test", /*version=*/"3", /*pulse=*/12, /*run=*/0};
+    int     pctx_ = -1;
+
+    void SetUp() override {
+        base_.make_legacy_tree(pulse_);
+        const std::string uri = al_contract::build_uri(HDF5_BACKEND, base_.str(), pulse_);
+        ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
+    }
+    void TearDown() override {
+        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+    }
+
+    // GLOBAL write of homogeneous_time plus, when ht == 1, the root timebase
+    // {1.0, 2.0}; `body` writes the rest inside the same operation.
+    template <class F>
+    void write_global(int ht, F body) {
+        int op = -1;
+        ASSERT_EQ(al_begin_global_action(pctx_, kIds, "", WRITE_OP, &op).code, 0);
+        AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
+        if (ht == 1) {
+            double t[2] = {kT0, kT1};
+            int    shape[1] = {2};
+            AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, t, DOUBLE_DATA, 1, shape));
+        }
+        body(op);
+        AL_ASSERT_OK(al_end_action(op));
+    }
+};
+
+// homogeneous_time = 0: the signal carries its own timebase "chan/time".
+TEST_F(Hdf5SliceReadPaths, InhomogeneousTimeSlices) {
+    write_global(0, [](int op) {
+        double t[3] = {1.0, 2.0, 4.0};
+        double v[3] = {10.0, 20.0, 40.0};
+        int    shape[1] = {3};
+        AL_EXPECT_OK(al_write_data(op, "chan/time", "chan/time", t, DOUBLE_DATA, 1, shape));
+        AL_EXPECT_OK(al_write_data(op, "chan/data", "chan/time", v, DOUBLE_DATA, 1, shape));
+    });
+    const struct {
+        double time;
+        int    interp;
+        double want;
+    } cases[] = {{1.4, CLOSEST_INTERP, 10.0}, {3.0, LINEAR_INTERP, 30.0},
+                 {3.5, PREVIOUS_INTERP, 20.0}};
+    for (const auto& c : cases) {
+        int op = -1;
+        AL_ASSERT_OK(al_begin_slice_action(pctx_, kIds, READ_OP, c.time, c.interp, &op));
+        void* buf = nullptr;
+        int   size[MAXDIM] = {0};
+        AL_EXPECT_OK(al_read_data(op, "chan/data", "chan/time", &buf, DOUBLE_DATA, 1, size));
+        ASSERT_EQ(size[0], 1) << "t=" << c.time;
+        EXPECT_EQ(static_cast<double*>(buf)[0], c.want) << "t=" << c.time << " interp=" << c.interp;
+        free(buf);
+        EXPECT_EQ(al_end_action(op).code, 0);
+    }
+}
+
+// Array lengths differ between dynamic AoS elements (3 then 5), so HDF5
+// stores per-element "_SHAPE" datasets.
+class Hdf5RaggedAosSlice : public Hdf5SliceReadPaths {
+protected:
+    void SetUp() override {
+        Hdf5SliceReadPaths::SetUp();
+        write_global(1, [](int op) {
+            int size = 2;
+            int aos = -1;
+            AL_ASSERT_OK(al_begin_arraystruct_action(op, kDynAos, kDynAosTimebase, &size, &aos));
+            const double times[2] = {kT0, kT1};
+            for (int i = 0; i < 2; ++i) {
+                AL_EXPECT_OK(al_contract::write_data<double>(aos, "time", {}, {times[i]}));
+                AL_EXPECT_OK(al_contract::write_data<double>(aos, "arr", {3 + 2 * i},
+                                                             std::vector<double>(3 + 2 * i, 1.0 + i)));
+                if (i == 0) AL_EXPECT_OK(al_iterate_over_arraystruct(aos, 1));
+            }
+            AL_EXPECT_OK(al_end_action(aos));
+        });
+    }
+
+    // Slice-read "arr" of the single selected element.
+    std::vector<double> slice_arr(double time, int interp) {
+        int op = -1;
+        EXPECT_EQ(al_begin_slice_action(pctx_, kIds, READ_OP, time, interp, &op).code, 0);
+        int size = -1;
+        int aos = -1;
+        AL_EXPECT_OK(al_begin_arraystruct_action(op, kDynAos, kDynAosTimebase, &size, &aos));
+        EXPECT_EQ(size, 1);
+        std::vector<int> shape;
+        std::vector<double> arr;
+        if (size == 1) AL_EXPECT_OK(al_contract::read_data<double>(aos, "arr", 1, &shape, &arr));
+        if (aos != 0) al_end_action(aos);
+        EXPECT_EQ(al_end_action(op).code, 0);
+        return arr;
+    }
+};
+
+TEST_F(Hdf5RaggedAosSlice, ClosestKeepsEachElementLength) {
+    EXPECT_EQ(slice_arr(1.4, CLOSEST_INTERP), std::vector<double>(3, 1.0));
+    EXPECT_EQ(slice_arr(1.6, CLOSEST_INTERP), std::vector<double>(5, 2.0));
+}
+
+// Documented behavior, not a defect pair: when the two samples have different
+// shapes, the reader skips the interpolation and returns no data, status 0
+// (hdf5_reader.cpp:727, "we skip this interpolation because of a mismatch
+// between slices shapes").
+TEST_F(Hdf5RaggedAosSlice, LinearAcrossDifferentLengthsReturnsNoData) {
+    EXPECT_TRUE(slice_arr(1.5, LINEAR_INTERP).empty());
+}
+
+// ---------------------------------------------------------------------------
+// HDF5 slice of a dynamic CHAR array — KNOWN DEFECT (decision D2).
+// ---------------------------------------------------------------------------
+// Two 4-character strings, one per time sample ("abcd" at t=1.0, "wxyz" at
+// t=2.0, shape {4, 2}). A GLOBAL read gives them back; a CLOSEST slice keeps
+// the {4, 1} shape but fills it with the wrong characters: "ab" then two NULs
+// at t=1.4, "cd" then two NULs at t=1.6, status 0. Not located in the code.
+std::string hdf5_dynamic_char_slice(double time) {
+    al_contract::TempBase base;
+    PulseId pulse{"test", "3", 12, 0};
+    base.make_legacy_tree(pulse);
+    const std::string uri = al_contract::build_uri(HDF5_BACKEND, base.str(), pulse);
+    int pctx = -1;
+    EXPECT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx).code, 0);
+    int op = -1;
+    EXPECT_EQ(al_begin_global_action(pctx, kIds, "", WRITE_OP, &op).code, 0);
+    int    ht = 1;
+    double t[2] = {kT0, kT1};
+    int    tshape[1] = {2};
+    char   chars[] = "abcdwxyz";
+    int    cshape[2] = {4, 2};
+    EXPECT_EQ(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr).code, 0);
+    EXPECT_EQ(al_write_data(op, kTimebase, kTimebase, t, DOUBLE_DATA, 1, tshape).code, 0);
+    EXPECT_EQ(al_write_data(op, "label", kTimebase, chars, CHAR_DATA, 2, cshape).code, 0);
+    EXPECT_EQ(al_end_action(op).code, 0);
+
+    int rop = -1;
+    EXPECT_EQ(al_begin_slice_action(pctx, kIds, READ_OP, time, CLOSEST_INTERP, &rop).code, 0);
+    char* buf = nullptr;
+    int   size[MAXDIM] = {0};
+    EXPECT_EQ(al_read_data(rop, "label", kTimebase, reinterpret_cast<void**>(&buf), CHAR_DATA, 2,
+                           size).code, 0);
+    std::string out;
+    if (buf != nullptr) out.assign(buf, static_cast<std::size_t>(size[0]) * size[1]);
+    free(buf);
+    al_end_action(rop);
+    al_close_pulse(pctx, CLOSE_PULSE);
+    return out;
+}
+
+TEST(SliceKnownDefects, DISABLED_Hdf5DynamicCharSliceReturnsTheSampleString) {
+    EXPECT_EQ(hdf5_dynamic_char_slice(1.4), "abcd");
+    EXPECT_EQ(hdf5_dynamic_char_slice(1.6), "wxyz");
+}
+
+TEST(SliceKnownDefects, Hdf5DynamicCharSliceCurrentlyReturnsWrongCharacters) {
+    EXPECT_EQ(hdf5_dynamic_char_slice(1.4), std::string("ab\0\0", 4));
+    EXPECT_EQ(hdf5_dynamic_char_slice(1.6), std::string("cd\0\0", 4))
+        << "a slice of a dynamic CHAR array now reads back differently — if it "
+           "is the sample's string, enable "
+           "SliceKnownDefects.DISABLED_Hdf5DynamicCharSliceReturnsTheSampleString";
+}
+
 }  // namespace
