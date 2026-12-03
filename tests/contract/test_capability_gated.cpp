@@ -41,9 +41,11 @@
 
 #include <gtest/gtest.h>
 
+#include <complex>
 #include <cstdlib>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using al_contract::PulseId;
@@ -337,6 +339,160 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<CapBackend>& info) {
         return std::string(info.param.name);
     });
+
+// ===========================================================================
+// Slice reads across data types and ranks.
+// ===========================================================================
+// A dynamic leaf of rank R has time as its last dimension (column-major, so
+// each time sample is one contiguous block). Two samples are written through
+// a GLOBAL write; a slice read must return the R-1 leading dimensions of the
+// selected sample, with a time extent of 1. LINEAR is checked on the
+// floating-point types only.
+constexpr const char* kTypedSignal = "sig";
+
+// One pulse holding a 2-sample dynamic signal of type T; shared by
+// SliceTypeMatrix and SliceKnownDefects.
+template <class T>
+class SlicedSignal {
+public:
+    SlicedSignal(const CapBackend& b, std::vector<int> block) : block_(std::move(block)) {
+        const std::size_t per = al_contract::element_count(block_);
+        all_ = al_contract::synth_buffer<T>(2 * per);
+        if (b.on_disk) base_.make_legacy_tree(pulse_);
+        const std::string uri = al_contract::build_uri(b.id, base_.str(), pulse_);
+        EXPECT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
+        int op = -1;
+        EXPECT_EQ(al_begin_global_action(pctx_, kIds, "", WRITE_OP, &op).code, 0);
+        int    ht = 1;
+        double t[2] = {kT0, kT1};
+        int    tshape[1] = {2};
+        std::vector<int> shape = block_;
+        shape.push_back(2);
+        AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
+        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, t, DOUBLE_DATA, 1, tshape));
+        AL_EXPECT_OK(al_write_data(op, kTypedSignal, kTimebase, all_.data(),
+                                   al_contract::DType<T>::value,
+                                   static_cast<int>(shape.size()), shape.data()));
+        AL_EXPECT_OK(al_end_action(op));
+    }
+    ~SlicedSignal() {
+        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+    }
+
+    // The values written for time sample k (0 or 1).
+    std::vector<T> sample(int k) const {
+        const std::size_t per = all_.size() / 2;
+        return std::vector<T>(all_.begin() + k * per, all_.begin() + (k + 1) * per);
+    }
+    std::vector<int> slice_shape() const {
+        std::vector<int> s = block_;
+        s.push_back(1);
+        return s;
+    }
+
+    // Slice-read the signal; returns the values and the reported shape.
+    std::vector<T> slice(double time, int interp, std::vector<int>* shape) {
+        const int rank = static_cast<int>(block_.size()) + 1;
+        int op = -1;
+        EXPECT_EQ(al_begin_slice_action(pctx_, kIds, READ_OP, time, interp, &op).code, 0);
+        void* buf = nullptr;
+        int   size[MAXDIM] = {0};
+        EXPECT_EQ(al_read_data(op, kTypedSignal, kTimebase, &buf, al_contract::DType<T>::value,
+                               rank, size).code, 0);
+        shape->assign(size, size + rank);
+        std::size_t n = 1;
+        for (int d : *shape) n *= static_cast<std::size_t>(d);
+        std::vector<T> out;
+        if (buf != nullptr) out.assign(static_cast<T*>(buf), static_cast<T*>(buf) + n);
+        free(buf);
+        EXPECT_EQ(al_end_action(op).code, 0);
+        return out;
+    }
+
+private:
+    al_contract::TempBase base_;
+    PulseId pulse_{/*database=*/"test", /*version=*/"3", /*pulse=*/12, /*run=*/0};
+    int     pctx_ = -1;
+    std::vector<int> block_;
+    std::vector<T> all_;
+};
+
+template <class T>
+std::vector<T> midpoint(const std::vector<T>& a, const std::vector<T>& b) {
+    std::vector<T> mid;
+    for (std::size_t i = 0; i < a.size(); ++i) mid.push_back((a[i] + b[i]) / 2.0);
+    return mid;
+}
+
+class SliceTypeMatrix : public ::testing::TestWithParam<std::tuple<CapBackend, int>> {
+protected:
+    // Leading (non-time) shape: rank 1 is a pure time series, rank 3 adds a
+    // 2x3 block per sample.
+    std::vector<int> block_shape() const {
+        return std::get<1>(GetParam()) == 1 ? std::vector<int>{} : std::vector<int>{2, 3};
+    }
+
+    template <class T>
+    void check(bool check_linear) {
+        SlicedSignal<T> sig(std::get<0>(GetParam()), block_shape());
+        std::vector<int> shape;
+        EXPECT_EQ(sig.slice(1.4, CLOSEST_INTERP, &shape), sig.sample(0)) << "CLOSEST t=1.4";
+        EXPECT_EQ(shape, sig.slice_shape()) << "CLOSEST t=1.4 shape";
+        EXPECT_EQ(sig.slice(1.6, CLOSEST_INTERP, &shape), sig.sample(1)) << "CLOSEST t=1.6";
+        EXPECT_EQ(sig.slice(1.9, PREVIOUS_INTERP, &shape), sig.sample(0)) << "PREVIOUS t=1.9";
+        if (check_linear) {
+            EXPECT_EQ(sig.slice(1.5, LINEAR_INTERP, &shape),
+                      midpoint(sig.sample(0), sig.sample(1)))
+                << "LINEAR t=1.5";
+            EXPECT_EQ(shape, sig.slice_shape()) << "LINEAR t=1.5 shape";
+        }
+    }
+};
+
+TEST_P(SliceTypeMatrix, Integer) { check<int>(/*check_linear=*/false); }
+TEST_P(SliceTypeMatrix, Double) { check<double>(/*check_linear=*/true); }
+TEST_P(SliceTypeMatrix, Complex) {
+    // HDF5 does not interpolate COMPLEX: see SliceKnownDefects below.
+    const bool hdf5 = std::get<0>(GetParam()).id == HDF5_BACKEND;
+    check<std::complex<double>>(/*check_linear=*/!hdf5);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, SliceTypeMatrix,
+    ::testing::Combine(::testing::ValuesIn(kSliceBackends), ::testing::Values(1, 3)),
+    [](const ::testing::TestParamInfo<std::tuple<CapBackend, int>>& info) {
+        return std::string(std::get<0>(info.param).name) + "_Rank" +
+               std::to_string(std::get<1>(info.param));
+    });
+
+// ---------------------------------------------------------------------------
+// HDF5 LINEAR slice of a COMPLEX signal — KNOWN DEFECT (decision D2).
+// ---------------------------------------------------------------------------
+// DataInterpolation::interpolate (src/data_interpolation.cpp:241-290) has
+// LINEAR cases for INTEGER, DOUBLE and CHAR but none for COMPLEX, so the
+// lower sample comes back unchanged, with status 0. Memory interpolates it.
+std::vector<std::complex<double>> hdf5_complex_linear_midpoint_read(
+    std::vector<std::complex<double>>* lower, std::vector<std::complex<double>>* expected) {
+    SlicedSignal<std::complex<double>> sig(kSliceBackends[0], {});
+    *lower = sig.sample(0);
+    *expected = midpoint(sig.sample(0), sig.sample(1));
+    std::vector<int> shape;
+    return sig.slice(1.5, LINEAR_INTERP, &shape);
+}
+
+TEST(SliceKnownDefects, DISABLED_Hdf5ComplexLinearInterpolates) {
+    std::vector<std::complex<double>> lower, expected;
+    EXPECT_EQ(hdf5_complex_linear_midpoint_read(&lower, &expected), expected)
+        << "a LINEAR slice must interpolate COMPLEX data like DOUBLE";
+}
+
+TEST(SliceKnownDefects, Hdf5ComplexLinearCurrentlyReturnsLowerSample) {
+    std::vector<std::complex<double>> lower, expected;
+    EXPECT_EQ(hdf5_complex_linear_midpoint_read(&lower, &expected), lower)
+        << "HDF5 now interpolates COMPLEX in a LINEAR slice — enable "
+           "SliceKnownDefects.DISABLED_Hdf5ComplexLinearInterpolates "
+           "(DataInterpolation::interpolate had no COMPLEX case)";
+}
 
 // ===========================================================================
 // HDF5-only positive detail: slice interpolation modes + timerange resampling.
