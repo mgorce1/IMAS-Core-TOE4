@@ -320,9 +320,11 @@ TEST(AosKnownDefects, AsciiAosReadWorksRightAfterThePrecedingLeaf) {
 // (imas/ids_metadata.py): the AoS path from its nearest AoS parent plus
 // "/time", so "outer/time" and "inner/time". The four topologies of the proposal are built from
 // synthetic paths, so MDSplus (model tree) and Flexbuffers (no same-session
-// read) stay out, as in AosMatrix. Every innermost element writes one leaf
-// per sampled type, with values keyed on its position so a mixed-up element
-// or a transposed array fails.
+// read) stay out, as in AosMatrix. DynamicInStatic has real instances: DD 4.1.1
+// holds 54 dynamic AoS whose nearest AoS parent is static, among them
+// core_sources/source/profiles_1d, which RealDynamicInStaticAos writes below.
+// Every innermost element writes one leaf per sampled type, with values keyed
+// on its position so a mixed-up element or a transposed array fails.
 struct AosTopology {
     const char* name;
     const char* outer_timebase;
@@ -493,6 +495,105 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<std::tuple<AosBackendCase, AosTopology>>& info) {
         return std::string(std::get<0>(info.param).name) + "_" +
                std::get<1>(info.param).name;
+    });
+
+// DynamicInStatic on a real DD 4.1.1 path: core_sources/source (static AoS)
+// holding source/profiles_1d (dynamic AoS), the case the IO-TRO cited on #17.
+// Timebases are what IMAS-Python sends without homogeneous time: "" for
+// "source", "profiles_1d/time" for "profiles_1d", "" for the leaves. Real names
+// let MDSplus join, since it resolves every path against its baked model tree.
+const BackendCase kRealDynamicInStaticBackends[] = {
+    {HDF5_BACKEND, "HDF5", /*on_disk=*/true},
+    {MEMORY_BACKEND, "Memory", /*on_disk=*/false},
+    {ASCII_BACKEND, "ASCII", /*on_disk=*/true},
+#ifdef AL_CONTRACT_HAVE_MDSPLUS
+    {MDSPLUS_BACKEND, "Mdsplus", /*on_disk=*/true},
+#endif
+};
+
+// ids_properties/homogeneous_time value for the timebases above (IMAS-Python
+// IDS_TIME_MODE_HETEROGENEOUS).
+constexpr int kHeterogeneousTime = 0;
+
+class RealDynamicInStaticAos : public ::testing::TestWithParam<BackendCase> {
+protected:
+    al_contract::TempBase base_;
+    PulseId pulse_{/*database=*/"test", /*version=*/"3", /*pulse=*/14, /*run=*/0};
+};
+
+TEST_P(RealDynamicInStaticAos, CoreSourcesProfiles1dReadsBack) {
+    const BackendCase b = GetParam();
+    if (b.id == MDSPLUS_BACKEND) AL_CONTRACT_SKIP_IF_MDSPLUS_UNCONFIGURED();
+    const int pctx = open_fresh_pulse(b.id, b.on_disk, base_, pulse_);
+    const std::vector<int> rho_shape{3};
+
+    int op = -1;
+    AL_ASSERT_OK(al_begin_global_action(pctx, "core_sources", "", WRITE_OP, &op));
+    // Written and read right before the AoS so ASCII finds it (AosKnownDefects).
+    AL_EXPECT_OK(al_contract::write_data<int>(op, "ids_properties/homogeneous_time", {},
+                                              {kHeterogeneousTime}));
+    int source_size = kTopoOuter;
+    int source = -1;
+    AL_ASSERT_OK(al_begin_arraystruct_action(op, "source", "", &source_size, &source));
+    for (int si = 0; si < kTopoOuter; ++si) {
+        AL_EXPECT_OK(al_contract::write_data<int>(source, "identifier/index", {}, {si + 1}));
+        int profile_size = kTopoInner;
+        int profile = -1;
+        AL_EXPECT_OK(al_begin_arraystruct_action(source, "profiles_1d", "profiles_1d/time",
+                                                 &profile_size, &profile));
+        for (int pi = 0; pi < kTopoInner; ++pi) {
+            const int key = si * 10 + pi;
+            AL_EXPECT_OK(al_contract::write_data<double>(profile, "time", {}, {element_time(key)}));
+            AL_EXPECT_OK(al_contract::write_data<double>(profile, "grid/rho_tor_norm", rho_shape,
+                                                         keyed_buffer<double>(key, 3)));
+            if (pi + 1 < kTopoInner) AL_EXPECT_OK(al_iterate_over_arraystruct(profile, 1));
+        }
+        if (profile != 0) AL_EXPECT_OK(al_end_action(profile));
+        if (si + 1 < kTopoOuter) AL_EXPECT_OK(al_iterate_over_arraystruct(source, 1));
+    }
+    if (source != 0) AL_EXPECT_OK(al_end_action(source));
+    AL_ASSERT_OK(al_end_action(op));
+
+    int rop = -1;
+    AL_ASSERT_OK(al_begin_global_action(pctx, "core_sources", "", READ_OP, &rop));
+    std::vector<int> shape, mode;
+    AL_EXPECT_OK(al_contract::read_data<int>(rop, "ids_properties/homogeneous_time", 0, &shape,
+                                             &mode));
+    EXPECT_EQ(mode, std::vector<int>{kHeterogeneousTime});
+    int rsource_size = 0;
+    int rsource = -1;
+    AL_EXPECT_OK(al_begin_arraystruct_action(rop, "source", "", &rsource_size, &rsource));
+    EXPECT_EQ(rsource_size, kTopoOuter) << "source AoS size";
+    for (int si = 0; si < rsource_size && si < kTopoOuter; ++si) {
+        const std::string where = "source[" + std::to_string(si) + "]";
+        std::vector<int> index;
+        AL_EXPECT_OK(al_contract::read_data<int>(rsource, "identifier/index", 0, &shape, &index))
+            << where;
+        EXPECT_EQ(index, std::vector<int>{si + 1}) << where << " identifier/index";
+        int rprofile_size = 0;
+        int rprofile = -1;
+        AL_EXPECT_OK(al_begin_arraystruct_action(rsource, "profiles_1d", "profiles_1d/time",
+                                                 &rprofile_size, &rprofile));
+        EXPECT_EQ(rprofile_size, kTopoInner) << where << " profiles_1d AoS size";
+        for (int pi = 0; pi < rprofile_size && pi < kTopoInner; ++pi) {
+            const std::string pwhere = where + ".profiles_1d[" + std::to_string(pi) + "]";
+            const int key = si * 10 + pi;
+            expect_element_time(rprofile, "profiles_1d/time", key, pwhere);
+            expect_leaf<double>(rprofile, "grid/rho_tor_norm", key, rho_shape, pwhere);
+            if (pi + 1 < rprofile_size) AL_EXPECT_OK(al_iterate_over_arraystruct(rprofile, 1));
+        }
+        if (rprofile != 0) al_end_action(rprofile);
+        if (si + 1 < rsource_size) AL_EXPECT_OK(al_iterate_over_arraystruct(rsource, 1));
+    }
+    if (rsource != 0) al_end_action(rsource);
+    al_end_action(rop);
+    al_close_pulse(pctx, CLOSE_PULSE);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, RealDynamicInStaticAos, ::testing::ValuesIn(kRealDynamicInStaticBackends),
+    [](const ::testing::TestParamInfo<BackendCase>& info) {
+        return std::string(info.param.name);
     });
 
 // ===========================================================================
