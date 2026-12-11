@@ -11,7 +11,7 @@
 #   3. the unit selection is hermetic — no filesystem-backed backend case.
 #
 # Usage: check_label_partition.sh <contract-tests-build-dir>
-#   e.g. check_label_partition.sh build/tests/contract
+#   e.g. check_label_partition.sh build-tests/tests/contract
 set -euo pipefail
 
 build_dir=${1:?usage: check_label_partition.sh <contract-tests-build-dir>}

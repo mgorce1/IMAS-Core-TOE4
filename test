@@ -108,7 +108,7 @@ print_summary() {
 run_common() {
   section "COMMON" "always-on backends (HDF5, memory, ASCII, flexbuffers) — host-native"
   # The `tests` presets are the same entry points as CI's blocking leg
-  # (contract-tests.yml): RelWithDebInfo, Ninja, no Python bindings, build/.
+  # (contract-tests.yml): RelWithDebInfo, Ninja, no Python bindings, build-tests/.
   # The && chain returns non-zero on the first failing step.
   cd "$REPO_ROOT" \
     && cmake --preset tests \

@@ -28,7 +28,7 @@ jobs:
         # binary dirs; builddir here only feeds the label-partition check.
         include:
           - preset: tests        # RelWithDebInfo
-            builddir: build
+            builddir: build-tests
           - preset: tests-debug
             builddir: build-debug
 

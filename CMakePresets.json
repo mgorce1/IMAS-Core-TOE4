@@ -7,7 +7,7 @@
       "displayName": "Test build (RelWithDebInfo)",
       "description": "Smoke + contract suites against the public C ABI; no Python bindings. Mirrors the blocking CI leg (contract-tests.yml).",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build",
+      "binaryDir": "${sourceDir}/build-tests",
       "cacheVariables": {
         "AL_BUILD_TESTS": "ON",
         "AL_PYTHON_BINDINGS": "OFF",
