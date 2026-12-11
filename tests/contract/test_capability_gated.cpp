@@ -790,10 +790,12 @@ TEST_F(Hdf5SliceAppend, PutThenPutSliceAccumulates) {
 // ===========================================================================
 // #112 changed three HDF5 read paths without adding a C++ test: the
 // inhomogeneous time vector (getTimeVector, homogeneous_time = 0), the
-// second-sample read of a LINEAR slice (with a separate branch for CHAR), and
-// the cache of the per-element "_SHAPE" datasets used when array lengths
-// differ between AoS elements. These tests go through each path and check
-// the data read back.
+// second-sample read of a LINEAR slice, and the cache of the per-element
+// "_SHAPE" datasets used when array lengths differ between AoS elements.
+// These tests go through the first and the last and check the data read back;
+// SliceTypeMatrix covers the LINEAR read for numeric types. The CHAR branch
+// of that read (HDF5HsSelectionReader::allocateBuffer, fixed by #109) is not
+// covered here: this base predates the fix.
 class Hdf5SliceReadPaths : public ::testing::Test {
 protected:
     al_contract::TempBase base_;
@@ -903,59 +905,6 @@ TEST_F(Hdf5RaggedAosSlice, ClosestKeepsEachElementLength) {
 // between slices shapes").
 TEST_F(Hdf5RaggedAosSlice, LinearAcrossDifferentLengthsReturnsNoData) {
     EXPECT_TRUE(slice_arr(1.5, LINEAR_INTERP).empty());
-}
-
-// ---------------------------------------------------------------------------
-// HDF5 slice of a dynamic CHAR array — KNOWN DEFECT (decision D2).
-// ---------------------------------------------------------------------------
-// Two 4-character strings, one per time sample ("abcd" at t=1.0, "wxyz" at
-// t=2.0, shape {4, 2}). A GLOBAL read gives them back; a CLOSEST slice keeps
-// the {4, 1} shape but fills it with the wrong characters: "ab" then two NULs
-// at t=1.4, "cd" then two NULs at t=1.6, status 0. Not located in the code.
-std::string hdf5_dynamic_char_slice(double time) {
-    al_contract::TempBase base;
-    PulseId pulse{"test", "3", 12, 0};
-    base.make_legacy_tree(pulse);
-    const std::string uri = al_contract::build_uri(HDF5_BACKEND, base.str(), pulse);
-    int pctx = -1;
-    EXPECT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx).code, 0);
-    int op = -1;
-    EXPECT_EQ(al_begin_global_action(pctx, kIds, "", WRITE_OP, &op).code, 0);
-    int    ht = 1;
-    double t[2] = {kT0, kT1};
-    int    tshape[1] = {2};
-    char   chars[] = "abcdwxyz";
-    int    cshape[2] = {4, 2};
-    EXPECT_EQ(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr).code, 0);
-    EXPECT_EQ(al_write_data(op, kTimebase, kTimebase, t, DOUBLE_DATA, 1, tshape).code, 0);
-    EXPECT_EQ(al_write_data(op, "label", kTimebase, chars, CHAR_DATA, 2, cshape).code, 0);
-    EXPECT_EQ(al_end_action(op).code, 0);
-
-    int rop = -1;
-    EXPECT_EQ(al_begin_slice_action(pctx, kIds, READ_OP, time, CLOSEST_INTERP, &rop).code, 0);
-    char* buf = nullptr;
-    int   size[MAXDIM] = {0};
-    EXPECT_EQ(al_read_data(rop, "label", kTimebase, reinterpret_cast<void**>(&buf), CHAR_DATA, 2,
-                           size).code, 0);
-    std::string out;
-    if (buf != nullptr) out.assign(buf, static_cast<std::size_t>(size[0]) * size[1]);
-    free(buf);
-    al_end_action(rop);
-    al_close_pulse(pctx, CLOSE_PULSE);
-    return out;
-}
-
-TEST(SliceKnownDefects, DISABLED_Hdf5DynamicCharSliceReturnsTheSampleString) {
-    EXPECT_EQ(hdf5_dynamic_char_slice(1.4), "abcd");
-    EXPECT_EQ(hdf5_dynamic_char_slice(1.6), "wxyz");
-}
-
-TEST(SliceKnownDefects, Hdf5DynamicCharSliceCurrentlyReturnsWrongCharacters) {
-    EXPECT_EQ(hdf5_dynamic_char_slice(1.4), std::string("ab\0\0", 4));
-    EXPECT_EQ(hdf5_dynamic_char_slice(1.6), std::string("cd\0\0", 4))
-        << "a slice of a dynamic CHAR array now reads back differently — if it "
-           "is the sample's string, enable "
-           "SliceKnownDefects.DISABLED_Hdf5DynamicCharSliceReturnsTheSampleString";
 }
 
 }  // namespace
