@@ -52,10 +52,10 @@ constexpr const char* kIds = "magnetics";
 // ASCII is a KnownDefect, not a plain refusal: al_begin_arraystruct_action's
 // READ side reports size 0 unless the previous read was the leaf written
 // right before the AOS. AsciiBackend::beginAction (READ_OP) indexes the whole
-// file into `curcontent_map` (ascii_backend.cpp:213-235) and leaves the stream
-// at EOF; a leaf read seeks through that map and stops right after the leaf,
-// but beginArraystructAction (ascii_backend.cpp:656-682) ignores the map and
-// only checks the next line of the stream. Reading an AOS first, as this
+// file into `curcontent_map` and leaves the stream at EOF; a leaf read seeks
+// through that map and stops right after the leaf, but beginArraystructAction
+// ignores the map and only checks the next line of the stream. Reading an AOS
+// first, as this
 // fixture does, therefore always gets 0. See AosKnownDefects below for the
 // paired DISABLED_/tripwire.
 // MDSplus is a Divergence, not a defect (issue #14): unlike every other

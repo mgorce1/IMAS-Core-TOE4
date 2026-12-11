@@ -474,7 +474,7 @@ INSTANTIATE_TEST_SUITE_P(
 // The timebase follows IMAS-Python (imas/backends/imas_core/db_entry_helpers.py):
 // "<aos>/time" from the IDS root, overridden to "/time" in homogeneous time
 // mode, as here. A bare "time" is not what the HLI sends, and Memory's slice
-// path rejects it (memory_backend.cpp:702 strips the AoS prefix).
+// path rejects it (MemoryBackend::prepareSlice strips the AoS prefix).
 constexpr const char* kDynAos = "slices";
 constexpr const char* kDynAosTimebase = "/time";
 
@@ -578,9 +578,9 @@ INSTANTIATE_TEST_SUITE_P(
 // ---------------------------------------------------------------------------
 // HDF5 LINEAR slice of a COMPLEX signal — KNOWN DEFECT (decision D2).
 // ---------------------------------------------------------------------------
-// DataInterpolation::interpolate (src/data_interpolation.cpp:241-290) has
-// LINEAR cases for INTEGER, DOUBLE and CHAR but none for COMPLEX, so the
-// lower sample comes back unchanged, with status 0. Memory interpolates it.
+// DataInterpolation::interpolate has LINEAR cases for INTEGER, DOUBLE and
+// CHAR but none for COMPLEX, so the lower sample comes back unchanged, with
+// status 0. Memory interpolates it.
 std::vector<std::complex<double>> hdf5_complex_linear_midpoint_read(
     std::vector<std::complex<double>>* lower, std::vector<std::complex<double>>* expected) {
     SlicedSignal<std::complex<double>> sig(kSliceBackends[0], {});
@@ -899,7 +899,7 @@ TEST_F(Hdf5RaggedAosSlice, ClosestKeepsEachElementLength) {
 
 // Documented behavior, not a defect pair: when the two samples have different
 // shapes, the reader skips the interpolation and returns no data, status 0
-// (hdf5_reader.cpp:727, "we skip this interpolation because of a mismatch
+// (HDF5Reader::read_ND_Data, "we skip this interpolation because of a mismatch
 // between slices shapes").
 TEST_F(Hdf5RaggedAosSlice, LinearAcrossDifferentLengthsReturnsNoData) {
     EXPECT_TRUE(slice_arr(1.5, LINEAR_INTERP).empty());
