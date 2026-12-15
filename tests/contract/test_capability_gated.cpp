@@ -409,6 +409,41 @@ public:
         return out;
     }
 
+    // Time-range read of the signal (empty dtime: no resampling); returns the
+    // values and the reported shape. With read_code, the status of the read is
+    // returned there instead of being expected to be 0.
+    std::vector<T> range(double tmin, double tmax, std::vector<double> dtime, int interp,
+                         std::vector<int>* shape, int* read_code = nullptr) {
+        const int rank = static_cast<int>(block_.size()) + 1;
+        int op = -1;
+        int dtime_shape = static_cast<int>(dtime.size());
+        double none = 0.0;
+        EXPECT_EQ(al_begin_timerange_action(pctx_, kIds, READ_OP, tmin, tmax,
+                                            dtime.empty() ? &none : dtime.data(),
+                                            &dtime_shape, interp, &op).code, 0);
+        void* buf = nullptr;
+        int   size[MAXDIM] = {0};
+        const al_status_t s = al_read_data(op, kTypedSignal, kTimebase, &buf,
+                                           al_contract::DType<T>::value, rank, size);
+        if (read_code != nullptr)
+            *read_code = s.code;
+        else
+            AL_EXPECT_OK(s);
+        shape->assign(size, size + rank);
+        std::vector<T> out;
+        if (buf != nullptr)
+            out.assign(static_cast<T*>(buf), static_cast<T*>(buf) + al_contract::element_count(*shape));
+        free(buf);
+        EXPECT_EQ(al_end_action(op).code, 0);
+        return out;
+    }
+
+    std::vector<int> shape_with_time(int n) const {
+        std::vector<int> s = block_;
+        s.push_back(n);
+        return s;
+    }
+
 private:
     al_contract::TempBase base_;
     PulseId pulse_{/*database=*/"test", /*version=*/"3", /*pulse=*/12, /*run=*/0};
@@ -464,6 +499,152 @@ INSTANTIATE_TEST_SUITE_P(
         return std::string(std::get<0>(info.param).name) + "_Rank" +
                std::to_string(std::get<1>(info.param));
     });
+
+// ---------------------------------------------------------------------------
+// Time-range reads across data types and ranks (HDF5, the only backend that
+// accepts TIMERANGE_OP). A window keeps the leading dimensions and selects
+// whole time samples; resampling onto {1.4, 1.6} (CLOSEST) gives both samples
+// back, onto {1.0, 1.5, 2.0} or with a 0.5 step (LINEAR) adds the midpoint. Three cases are
+// known defects and only checked in TimeRangeKnownDefects: a window that
+// starts after the first sample at rank > 1, and resampling INTEGER or
+// COMPLEX data.
+// ---------------------------------------------------------------------------
+class TimeRangeTypeMatrix : public ::testing::TestWithParam<int> {
+protected:
+    template <class T>
+    void check(bool check_resampling) {
+        const bool rank1 = GetParam() == 1;
+        SlicedSignal<T> sig(kBackends[0], rank1 ? std::vector<int>{} : std::vector<int>{2, 3});
+        std::vector<int> shape;
+        std::vector<T>   both = sig.sample(0);
+        const std::vector<T> s1 = sig.sample(1);
+        both.insert(both.end(), s1.begin(), s1.end());
+
+        EXPECT_EQ(sig.range(kT0, kT1, {}, UNDEFINED_INTERP, &shape), both) << "whole window";
+        EXPECT_EQ(shape, sig.shape_with_time(2)) << "whole window shape";
+        if (rank1) {
+            EXPECT_EQ(sig.range(1.5, kT1, {}, UNDEFINED_INTERP, &shape), s1) << "upper half window";
+            EXPECT_EQ(shape, sig.shape_with_time(1)) << "upper half window shape";
+        }
+        if (check_resampling) {
+            EXPECT_EQ(sig.range(kT0, kT1, {1.4, 1.6}, CLOSEST_INTERP, &shape), both)
+                << "CLOSEST onto 2 points";
+            EXPECT_EQ(shape, sig.shape_with_time(2)) << "CLOSEST onto 2 points shape";
+            std::vector<T> want = sig.sample(0);
+            const std::vector<T> mid = midpoint(sig.sample(0), s1);
+            want.insert(want.end(), mid.begin(), mid.end());
+            want.insert(want.end(), s1.begin(), s1.end());
+            EXPECT_EQ(sig.range(kT0, kT1, {1.0, 1.5, 2.0}, LINEAR_INTERP, &shape), want)
+                << "LINEAR onto 3 points";
+            EXPECT_EQ(shape, sig.shape_with_time(3)) << "LINEAR onto 3 points shape";
+            EXPECT_EQ(sig.range(kT0, kT1, {0.5}, LINEAR_INTERP, &shape), want)
+                << "LINEAR with a 0.5 step";
+            EXPECT_EQ(shape, sig.shape_with_time(3)) << "LINEAR with a 0.5 step shape";
+        }
+    }
+};
+
+TEST_P(TimeRangeTypeMatrix, Integer) { check<int>(/*check_resampling=*/false); }
+TEST_P(TimeRangeTypeMatrix, Double) { check<double>(/*check_resampling=*/true); }
+TEST_P(TimeRangeTypeMatrix, Complex) { check<std::complex<double>>(/*check_resampling=*/false); }
+
+INSTANTIATE_TEST_SUITE_P(
+    Hdf5, TimeRangeTypeMatrix, ::testing::Values(1, 3),
+    [](const ::testing::TestParamInfo<int>& info) {
+        return "Rank" + std::to_string(info.param);
+    });
+
+// ---------------------------------------------------------------------------
+// HDF5 time-range reads — KNOWN DEFECTS (decision D2).
+// ---------------------------------------------------------------------------
+// Three defects, all present in develop. The pair DISABLED_ + tripwire is
+// used where today's behavior is stable; where it is undefined behavior
+// (heap overflow, null pointer), only the DISABLED_ correct contract is kept.
+
+// Rank > 1, window starting after the first sample: status 0 and the right
+// shape, but wrong values. HDF5HsSelectionReader::setHyperSlabs sets the
+// window start (time_range.tmin_index) as the offset of every non-AoS
+// dimension instead of the time dimension only, so the leading dimensions
+// are shifted and the buffer is only partly filled: 2 of the 6 values are
+// written, the rest is left uninitialized.
+std::vector<double> hdf5_rank3_upper_half_window(std::vector<double>* expected,
+                                                 std::vector<int>* shape,
+                                                 std::vector<int>* expected_shape) {
+    SlicedSignal<double> sig(kBackends[0], {2, 3});
+    *expected = sig.sample(1);
+    *expected_shape = sig.shape_with_time(1);
+    return sig.range(1.5, kT1, {}, UNDEFINED_INTERP, shape);
+}
+
+TEST(TimeRangeKnownDefects, DISABLED_Rank3WindowAfterFirstSampleKeepsValues) {
+    std::vector<double> expected;
+    std::vector<int>    shape, expected_shape;
+    EXPECT_EQ(hdf5_rank3_upper_half_window(&expected, &shape, &expected_shape), expected)
+        << "a window must select whole time samples at any rank";
+    EXPECT_EQ(shape, expected_shape);
+}
+
+// Tripwire: only the stable part is pinned (the shape, and the first value,
+// which is always read from the wrong place); the uninitialized values are
+// never compared.
+TEST(TimeRangeKnownDefects, Rank3WindowAfterFirstSampleCurrentlyReturnsWrongValues) {
+    std::vector<double> expected;
+    std::vector<int>    shape, expected_shape;
+    const std::vector<double> got = hdf5_rank3_upper_half_window(&expected, &shape, &expected_shape);
+    EXPECT_EQ(shape, expected_shape);
+    ASSERT_EQ(got.size(), expected.size());
+    EXPECT_NE(got[0], expected[0])
+        << "HDF5 now returns the right values — enable "
+           "TimeRangeKnownDefects.DISABLED_Rank3WindowAfterFirstSampleKeepsValues "
+           "(HDF5HsSelectionReader::setHyperSlabs offset every dimension)";
+}
+
+// INTEGER resampling, no tripwire: DataInterpolation::interpolate_with_resampling
+// copies each resampled sample with time_slice_shape * sizeof(double) bytes
+// whatever the type, so an INTEGER sample overflows its heap buffer. At rank 1
+// the overflow is silent outside a sanitizer build; at rank 3, used here, it
+// aborts the process (glibc heap check), so the test fails in every build.
+TEST(TimeRangeKnownDefects, DISABLED_IntegerResamplingKeepsSamples) {
+    SlicedSignal<int> sig(kBackends[0], {2, 3});
+    std::vector<int> shape;
+    std::vector<int> want = sig.sample(0);
+    const std::vector<int> s1 = sig.sample(1);
+    want.insert(want.end(), s1.begin(), s1.end());
+    EXPECT_EQ(sig.range(kT0, kT1, {1.4, 1.6}, CLOSEST_INTERP, &shape), want);
+    EXPECT_EQ(shape, sig.shape_with_time(2));
+}
+
+// COMPLEX resampling: interpolate_with_resampling has no COMPLEX case. With
+// CLOSEST or PREVIOUS the result pointers are never assigned and the copy
+// crashes (no tripwire). With LINEAR the read fails with BACKEND_ERR and the
+// misleading "Exactly 2 slices are required for LINEAR_INTERP interpolation
+// mode."; the exception skips the free of the read buffer, which
+// LeakSanitizer reports for the tripwire below (48 bytes, library side).
+TEST(TimeRangeKnownDefects, DISABLED_ComplexClosestResamplingKeepsSamples) {
+    SlicedSignal<std::complex<double>> sig(kBackends[0], {});
+    std::vector<int> shape;
+    EXPECT_EQ(sig.range(kT0, kT1, {1.4, 1.6}, CLOSEST_INTERP, &shape),
+              (std::vector<std::complex<double>>{sig.sample(0)[0], sig.sample(1)[0]}));
+}
+
+TEST(TimeRangeKnownDefects, DISABLED_ComplexLinearResamplingInterpolates) {
+    SlicedSignal<std::complex<double>> sig(kBackends[0], {});
+    std::vector<int> shape;
+    const std::vector<std::complex<double>> s0 = sig.sample(0), s1 = sig.sample(1);
+    EXPECT_EQ(sig.range(kT0, kT1, {1.0, 1.5, 2.0}, LINEAR_INTERP, &shape),
+              (std::vector<std::complex<double>>{s0[0], (s0[0] + s1[0]) / 2.0, s1[0]}));
+}
+
+TEST(TimeRangeKnownDefects, ComplexLinearResamplingCurrentlyFails) {
+    SlicedSignal<std::complex<double>> sig(kBackends[0], {});
+    std::vector<int> shape;
+    int code = 0;
+    EXPECT_TRUE(sig.range(kT0, kT1, {1.0, 1.5, 2.0}, LINEAR_INTERP, &shape, &code).empty());
+    EXPECT_EQ(code, BACKEND_ERR)
+        << "HDF5 no longer refuses LINEAR resampling of COMPLEX data — enable "
+           "TimeRangeKnownDefects.DISABLED_ComplexLinearResamplingInterpolates "
+           "(interpolate_with_resampling had no COMPLEX case)";
+}
 
 // ===========================================================================
 // Slice reads of a dynamic AoS.
@@ -670,6 +851,195 @@ TEST_F(Hdf5TimeDependent, TimeRangeReadWithResampling) {
     EXPECT_EQ(static_cast<double*>(buf)[2], kV1);
     free(buf);
     EXPECT_EQ(al_end_action(op).code, 0);
+}
+
+// ===========================================================================
+// HDF5 time-range window bounds.
+// ===========================================================================
+// Four stored samples, t = {1, 2, 3, 4} -> v = {10, 20, 30, 40}, so a window
+// can start, end or fall strictly between stored times.
+class Hdf5TimeRangeBounds : public ::testing::Test {
+protected:
+    al_contract::TempBase base_;
+    PulseId pulse_{/*database=*/"test", /*version=*/"3", /*pulse=*/12, /*run=*/0};
+    int     pctx_ = -1;
+
+    void SetUp() override {
+        base_.make_legacy_tree(pulse_);
+        const std::string uri = al_contract::build_uri(HDF5_BACKEND, base_.str(), pulse_);
+        ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
+        int op = -1;
+        ASSERT_EQ(al_begin_global_action(pctx_, kIds, "", WRITE_OP, &op).code, 0);
+        int    ht = 1;
+        double t[4] = {1.0, 2.0, 3.0, 4.0};
+        double v[4] = {10.0, 20.0, 30.0, 40.0};
+        int    shape[1] = {4};
+        AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
+        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, t, DOUBLE_DATA, 1, shape));
+        AL_EXPECT_OK(al_write_data(op, kSignal, kTimebase, v, DOUBLE_DATA, 1, shape));
+        AL_ASSERT_OK(al_end_action(op));
+    }
+    void TearDown() override {
+        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+    }
+
+    // Time-range read of the signal and of the timebase; an empty dtime means
+    // no resampling.
+    void range(double tmin, double tmax, std::vector<double> dtime, int interp,
+               std::vector<double>* values, std::vector<double>* times) {
+        int op = -1;
+        int dtime_shape = static_cast<int>(dtime.size());
+        double none = 0.0;
+        AL_ASSERT_OK(al_begin_timerange_action(pctx_, kIds, READ_OP, tmin, tmax,
+                                               dtime.empty() ? &none : dtime.data(),
+                                               &dtime_shape, interp, &op));
+        read_1d(op, kSignal, values);
+        read_1d(op, kTimebase, times);
+        EXPECT_EQ(al_end_action(op).code, 0);
+    }
+
+private:
+    static void read_1d(int op, const char* path, std::vector<double>* out) {
+        void* buf = nullptr;
+        int   size[MAXDIM] = {0};
+        AL_EXPECT_OK(al_read_data(op, path, kTimebase, &buf, DOUBLE_DATA, 1, size));
+        out->clear();
+        if (buf != nullptr) out->assign(static_cast<double*>(buf), static_cast<double*>(buf) + size[0]);
+        free(buf);
+    }
+};
+
+// Without resampling both bounds are inclusive.
+TEST_F(Hdf5TimeRangeBounds, WindowWithoutResamplingIsInclusive) {
+    const struct {
+        double              tmin, tmax;
+        std::vector<double> want;
+    } cases[] = {
+        {2.0, 3.0, {20.0, 30.0}},                // bounds on stored times
+        {1.5, 3.5, {20.0, 30.0}},                // bounds between stored times
+        {2.0, 2.0, {20.0}},                      // zero-width window on a stored time
+        {0.0, 10.0, {10.0, 20.0, 30.0, 40.0}},   // wider than the data
+        {1.0, 4.0, {10.0, 20.0, 30.0, 40.0}},    // exactly the data
+    };
+    for (const auto& c : cases) {
+        std::vector<double> v, t;
+        range(c.tmin, c.tmax, {}, UNDEFINED_INTERP, &v, &t);
+        EXPECT_EQ(v, c.want) << "[" << c.tmin << ", " << c.tmax << "] values";
+        std::vector<double> want_t;
+        for (double x : c.want) want_t.push_back(x / 10.0);
+        EXPECT_EQ(t, want_t) << "[" << c.tmin << ", " << c.tmax << "] times";
+    }
+}
+
+// A window that holds no stored time returns no data. A window that ends
+// before the first stored time is a known defect, see
+// DISABLED_WindowBeforeFirstTimeIsEmpty below.
+TEST_F(Hdf5TimeRangeBounds, WindowWithoutStoredTimeIsEmpty) {
+    const struct {
+        double tmin, tmax;
+    } cases[] = {{2.2, 2.8}, {5.0, 6.0}};
+    for (const auto& c : cases) {
+        std::vector<double> v, t;
+        range(c.tmin, c.tmax, {}, UNDEFINED_INTERP, &v, &t);
+        EXPECT_TRUE(v.empty()) << "[" << c.tmin << ", " << c.tmax << "] values";
+        EXPECT_TRUE(t.empty()) << "[" << c.tmin << ", " << c.tmax << "] times";
+    }
+}
+
+// KNOWN DEFECT, no tripwire. For a window that ends before the first stored
+// time, DataInterpolation::getTimeRangeIndices searches tmax with a size_t
+// index running down "while i >= 0", which is always true: it wraps around
+// and reads before the time vector (heap-buffer-overflow under ASan). The
+// read happens to return no data, but that result is undefined behavior,
+// so there is nothing stable for a tripwire to pin. This test is red only in
+// the sanitizer build (preset `sanitize`): a green run elsewhere proves nothing.
+TEST_F(Hdf5TimeRangeBounds, DISABLED_WindowBeforeFirstTimeIsEmpty) {
+    std::vector<double> v, t;
+    range(0.0, 0.5, {}, UNDEFINED_INTERP, &v, &t);
+    EXPECT_TRUE(v.empty());
+}
+
+// LINEAR resampling onto a grid whose last point is the last stored time.
+TEST_F(Hdf5TimeRangeBounds, LinearGridEndingOnLastStoredTime) {
+    std::vector<double> v, t;
+    range(3.0, 4.0, {3.0, 3.5, 4.0}, LINEAR_INTERP, &v, &t);
+    EXPECT_EQ(v, (std::vector<double>{30.0, 35.0, 40.0}));
+    EXPECT_EQ(t, (std::vector<double>{3.0, 3.5, 4.0}));
+}
+
+// LINEAR resampling with a fixed step, from tmin to tmax inclusive.
+TEST_F(Hdf5TimeRangeBounds, LinearFixedStepEndingOnLastStoredTime) {
+    std::vector<double> v, t;
+    range(3.0, 4.0, {0.5}, LINEAR_INTERP, &v, &t);
+    EXPECT_EQ(v, (std::vector<double>{30.0, 35.0, 40.0}));
+    EXPECT_EQ(t, (std::vector<double>{3.0, 3.5, 4.0}));
+}
+
+// A fixed step that does not divide the window: the grid starts at tmin and
+// stops at the last point not after tmax (1.0, 1.8, 2.6, 3.4; 4.2 > 4.0).
+TEST_F(Hdf5TimeRangeBounds, FixedStepStopsAtOrBeforeTmax) {
+    std::vector<double> v, t;
+    range(1.0, 4.0, {0.8}, LINEAR_INTERP, &v, &t);
+    const std::vector<double> want_t = {1.0, 1.8, 2.6, 3.4};
+    ASSERT_EQ(t.size(), want_t.size());
+    ASSERT_EQ(v.size(), want_t.size());
+    for (std::size_t i = 0; i < want_t.size(); ++i) {
+        EXPECT_NEAR(t[i], want_t[i], 1e-12) << "time " << i;
+        EXPECT_NEAR(v[i], 10.0 * want_t[i], 1e-9) << "value " << i;
+    }
+}
+
+// Fixed-step edge cases: a step larger than the window, equal to it, and a
+// zero-width window.
+TEST_F(Hdf5TimeRangeBounds, FixedStepEdgeCases) {
+    const struct {
+        double              tmin, tmax, step;
+        std::vector<double> want_t;
+    } cases[] = {
+        {2.0, 3.0, 5.0, {2.0}},
+        {2.0, 3.0, 1.0, {2.0, 3.0}},
+        {2.0, 2.0, 0.5, {2.0}},
+    };
+    for (const auto& c : cases) {
+        std::vector<double> v, t;
+        range(c.tmin, c.tmax, {c.step}, LINEAR_INTERP, &v, &t);
+        std::vector<double> want_v;
+        for (double x : c.want_t) want_v.push_back(10.0 * x);
+        const std::string where = "[" + std::to_string(c.tmin) + ", " + std::to_string(c.tmax) +
+                                  "] step " + std::to_string(c.step);
+        EXPECT_EQ(t, c.want_t) << where << " times";
+        EXPECT_EQ(v, want_v) << where << " values";
+    }
+}
+
+// With a target grid, the grid sets the range: tmin and tmax are replaced by
+// its first and last points (DataInterpolation::getTimeRangeIndices).
+TEST_F(Hdf5TimeRangeBounds, TargetGridOverridesWindow) {
+    std::vector<double> v, t;
+    range(2.0, 3.0, {1.0, 4.0}, LINEAR_INTERP, &v, &t);
+    EXPECT_EQ(v, (std::vector<double>{10.0, 40.0}));
+    EXPECT_EQ(t, (std::vector<double>{1.0, 4.0}));
+}
+
+// Resampling onto a non-uniform grid, in each interpolation mode.
+TEST_F(Hdf5TimeRangeBounds, NonUniformGridInEachMode) {
+    const std::vector<double> grid = {1.0, 1.4, 2.6, 4.0};
+    const struct {
+        int                 interp;
+        std::vector<double> want;
+    } cases[] = {
+        {CLOSEST_INTERP, {10.0, 10.0, 30.0, 40.0}},
+        {PREVIOUS_INTERP, {10.0, 10.0, 20.0, 40.0}},
+        {LINEAR_INTERP, {10.0, 14.0, 26.0, 40.0}},
+    };
+    for (const auto& c : cases) {
+        std::vector<double> v, t;
+        range(1.0, 4.0, grid, c.interp, &v, &t);
+        ASSERT_EQ(v.size(), c.want.size()) << "interp=" << c.interp;
+        for (std::size_t i = 0; i < v.size(); ++i)
+            EXPECT_DOUBLE_EQ(v[i], c.want[i]) << "interp=" << c.interp << " t=" << grid[i];
+        EXPECT_EQ(t, grid) << "interp=" << c.interp << " times";
+    }
 }
 
 // A slice READ with UNDEFINED_INTERP is a documented refusal (an interp mode is
