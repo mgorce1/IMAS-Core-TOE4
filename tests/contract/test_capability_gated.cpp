@@ -350,26 +350,32 @@ INSTANTIATE_TEST_SUITE_P(
 // floating-point types only.
 constexpr const char* kTypedSignal = "sig";
 
-// One pulse holding a 2-sample dynamic signal of type T; shared by
-// SliceTypeMatrix and SliceKnownDefects.
+// SlicedSignal samples at kT0 + k; the 2-sample tests still name the second
+// time kT1.
+static_assert(kT1 == kT0 + 1.0, "kT1 must be the second SlicedSignal time");
+
+// One pulse holding a dynamic signal of type T, sampled at t = kT0 + k
+// (2 samples by default) through a GLOBAL write; shared by the slice,
+// put_slice and time-range tests.
 template <class T>
 class SlicedSignal {
 public:
-    SlicedSignal(const CapBackend& b, std::vector<int> block) : block_(std::move(block)) {
+    SlicedSignal(const CapBackend& b, std::vector<int> block, int samples = 2)
+        : block_(std::move(block)) {
         const std::size_t per = al_contract::element_count(block_);
-        all_ = al_contract::synth_buffer<T>(2 * per);
+        all_ = al_contract::synth_buffer<T>(samples * per);
         if (b.on_disk) base_.make_legacy_tree(pulse_);
         const std::string uri = al_contract::build_uri(b.id, base_.str(), pulse_);
         EXPECT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
         int op = -1;
         EXPECT_EQ(al_begin_global_action(pctx_, kIds, "", WRITE_OP, &op).code, 0);
         int    ht = 1;
-        double t[2] = {kT0, kT1};
-        int    tshape[1] = {2};
-        std::vector<int> shape = block_;
-        shape.push_back(2);
+        std::vector<double> t;
+        for (int k = 0; k < samples; ++k) t.push_back(kT0 + k);
+        int    tshape[1] = {samples};
+        std::vector<int> shape = shape_with_time(samples);
         AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
-        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, t, DOUBLE_DATA, 1, tshape));
+        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, t.data(), DOUBLE_DATA, 1, tshape));
         AL_EXPECT_OK(al_write_data(op, kTypedSignal, kTimebase, all_.data(),
                                    al_contract::DType<T>::value,
                                    static_cast<int>(shape.size()), shape.data()));
@@ -379,10 +385,31 @@ public:
         if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
     }
 
-    // The values written for time sample k (0 or 1).
+    // The values written for time sample k (t = kT0 + k).
     std::vector<T> sample(int k) const {
-        const std::size_t per = all_.size() / 2;
+        const std::size_t per = al_contract::element_count(block_);
         return std::vector<T>(all_.begin() + k * per, all_.begin() + (k + 1) * per);
+    }
+    // Every value written, sample after sample.
+    const std::vector<T>& all() const { return all_; }
+
+    // Append one sample at the next time through a WRITE slice. Only the
+    // dynamic leaves are written: IMAS-Python's put_slice skips static data.
+    void put_slice() {
+        const std::size_t per = al_contract::element_count(block_);
+        const std::size_t k = all_.size() / per;
+        all_ = al_contract::synth_buffer<T>(all_.size() + per);  // same prefix, one new block
+        int op = -1;
+        AL_ASSERT_OK(al_begin_slice_action(pctx_, kIds, WRITE_OP, UNDEFINED_TIME,
+                                           UNDEFINED_INTERP, &op));
+        double t = kT0 + static_cast<double>(k);
+        int    tshape[1] = {1};
+        std::vector<int> shape = slice_shape();
+        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, &t, DOUBLE_DATA, 1, tshape));
+        AL_EXPECT_OK(al_write_data(op, kTypedSignal, kTimebase, all_.data() + k * per,
+                                   al_contract::DType<T>::value,
+                                   static_cast<int>(shape.size()), shape.data()));
+        AL_EXPECT_OK(al_end_action(op));
     }
     std::vector<int> slice_shape() const {
         std::vector<int> s = block_;
@@ -435,6 +462,31 @@ public:
             out.assign(static_cast<T*>(buf), static_cast<T*>(buf) + al_contract::element_count(*shape));
         free(buf);
         EXPECT_EQ(al_end_action(op).code, 0);
+        return out;
+    }
+
+    // GLOBAL read of the signal and of its timebase; returns the values and
+    // the reported shape.
+    std::vector<T> global(std::vector<int>* shape, std::vector<double>* times) {
+        const int rank = static_cast<int>(block_.size()) + 1;
+        int op = -1;
+        AL_EXPECT_OK(al_begin_global_action(pctx_, kIds, "", READ_OP, &op));
+        void* buf = nullptr;
+        int   size[MAXDIM] = {0};
+        AL_EXPECT_OK(al_read_data(op, kTypedSignal, kTimebase, &buf, al_contract::DType<T>::value,
+                                  rank, size));
+        shape->assign(size, size + rank);
+        std::vector<T> out;
+        if (buf != nullptr)
+            out.assign(static_cast<T*>(buf), static_cast<T*>(buf) + al_contract::element_count(*shape));
+        free(buf);
+        buf = nullptr;
+        int tsize[MAXDIM] = {0};
+        AL_EXPECT_OK(al_read_data(op, kTimebase, kTimebase, &buf, DOUBLE_DATA, 1, tsize));
+        times->clear();
+        if (buf != nullptr) times->assign(static_cast<double*>(buf), static_cast<double*>(buf) + tsize[0]);
+        free(buf);
+        AL_EXPECT_OK(al_end_action(op));
         return out;
     }
 
@@ -494,6 +546,47 @@ TEST_P(SliceTypeMatrix, Complex) {
 
 INSTANTIATE_TEST_SUITE_P(
     Backends, SliceTypeMatrix,
+    ::testing::Combine(::testing::ValuesIn(kSliceBackends), ::testing::Values(1, 3)),
+    [](const ::testing::TestParamInfo<std::tuple<CapBackend, int>>& info) {
+        return std::string(std::get<0>(info.param).name) + "_Rank" +
+               std::to_string(std::get<1>(info.param));
+    });
+
+// ---------------------------------------------------------------------------
+// put, then put_slice: the common HLI path. A GLOBAL put of one sample, then
+// two put_slices of one sample each. Every sample must read back alone through
+// SLICE_OP, and all three through GLOBAL_OP. The slice reads come first: on
+// Memory, a GLOBAL read of data held only as slices merges them first
+// (ALData::prependData), so a later slice read would not see that state.
+// ---------------------------------------------------------------------------
+class PutSliceMatrix : public ::testing::TestWithParam<std::tuple<CapBackend, int>> {
+protected:
+    template <class T>
+    void check() {
+        const bool rank1 = std::get<1>(GetParam()) == 1;
+        SlicedSignal<T> sig(std::get<0>(GetParam()),
+                            rank1 ? std::vector<int>{} : std::vector<int>{2, 3}, /*samples=*/1);
+        ASSERT_NO_FATAL_FAILURE(sig.put_slice());
+        ASSERT_NO_FATAL_FAILURE(sig.put_slice());
+        std::vector<int> shape;
+        for (int k = 0; k < 3; ++k) {
+            const double t = kT0 + k;
+            EXPECT_EQ(sig.slice(t, CLOSEST_INTERP, &shape), sig.sample(k)) << "SLICE t=" << t;
+            EXPECT_EQ(shape, sig.slice_shape()) << "SLICE t=" << t << " shape";
+        }
+        std::vector<double> times;
+        EXPECT_EQ(sig.global(&shape, &times), sig.all()) << "GLOBAL values";
+        EXPECT_EQ(shape, sig.shape_with_time(3)) << "GLOBAL shape";
+        EXPECT_EQ(times, (std::vector<double>{kT0, kT0 + 1, kT0 + 2})) << "GLOBAL times";
+    }
+};
+
+TEST_P(PutSliceMatrix, Integer) { check<int>(); }
+TEST_P(PutSliceMatrix, Double) { check<double>(); }
+TEST_P(PutSliceMatrix, Complex) { check<std::complex<double>>(); }
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, PutSliceMatrix,
     ::testing::Combine(::testing::ValuesIn(kSliceBackends), ::testing::Values(1, 3)),
     [](const ::testing::TestParamInfo<std::tuple<CapBackend, int>>& info) {
         return std::string(std::get<0>(info.param).name) + "_Rank" +
@@ -664,7 +757,9 @@ struct DynAosElement {
     std::vector<double> arr;
 };
 
-const DynAosElement kDynElements[2] = {{10.0, {1.0, 2.0, 3.0}}, {20.0, {5.0, 6.0, 7.0}}};
+// Element k is stored at t = kT0 + k.
+const DynAosElement kDynElements[3] = {
+    {10.0, {1.0, 2.0, 3.0}}, {20.0, {5.0, 6.0, 7.0}}, {30.0, {9.0, 10.0, 11.0}}};
 
 class SliceDynamicAos : public ::testing::TestWithParam<CapBackend> {
 protected:
@@ -673,32 +768,48 @@ protected:
     int     pctx_ = -1;
 
     void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(open());
+        ASSERT_NO_FATAL_FAILURE(write(/*slice=*/false, 0, 2));
+    }
+    void TearDown() override {
+        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+    }
+
+    void open() {
         const CapBackend& b = GetParam();
         if (b.on_disk) base_.make_legacy_tree(pulse_);
         const std::string uri = al_contract::build_uri(b.id, base_.str(), pulse_);
         ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
+    }
+
+    // Write elements [first, first + n) of kDynElements, through a GLOBAL put
+    // (with homogeneous_time) or a put_slice (dynamic leaves only).
+    void write(bool slice, int first, int n) {
         int op = -1;
-        ASSERT_EQ(al_begin_global_action(pctx_, kIds, "", WRITE_OP, &op).code, 0);
-        int ht = 1;
-        AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
-        double tt[2] = {kT0, kT1};
-        int tsh[1] = {2};
-        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, tt, DOUBLE_DATA, 1, tsh));
-        int size = 2;
+        if (slice) {
+            AL_ASSERT_OK(al_begin_slice_action(pctx_, kIds, WRITE_OP, UNDEFINED_TIME,
+                                               UNDEFINED_INTERP, &op));
+        } else {
+            AL_ASSERT_OK(al_begin_global_action(pctx_, kIds, "", WRITE_OP, &op));
+            int ht = 1;
+            AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
+        }
+        std::vector<double> tt;
+        for (int i = 0; i < n; ++i) tt.push_back(kT0 + first + i);
+        int tsh[1] = {n};
+        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, tt.data(), DOUBLE_DATA, 1, tsh));
+        int size = n;
         int aos = -1;
         AL_ASSERT_OK(al_begin_arraystruct_action(op, kDynAos, kDynAosTimebase, &size, &aos));
-        const double times[2] = {kT0, kT1};
-        for (int i = 0; i < 2; ++i) {
-            AL_EXPECT_OK(al_contract::write_data<double>(aos, "time", {}, {times[i]}));
-            AL_EXPECT_OK(al_contract::write_data<double>(aos, "val", {}, {kDynElements[i].val}));
-            AL_EXPECT_OK(al_contract::write_data<double>(aos, "arr", {3}, kDynElements[i].arr));
-            if (i == 0) AL_EXPECT_OK(al_iterate_over_arraystruct(aos, 1));
+        for (int i = 0; i < n; ++i) {
+            const DynAosElement& e = kDynElements[first + i];
+            AL_EXPECT_OK(al_contract::write_data<double>(aos, "time", {}, {tt[i]}));
+            AL_EXPECT_OK(al_contract::write_data<double>(aos, "val", {}, {e.val}));
+            AL_EXPECT_OK(al_contract::write_data<double>(aos, "arr", {3}, e.arr));
+            if (i + 1 < n) AL_EXPECT_OK(al_iterate_over_arraystruct(aos, 1));
         }
         AL_EXPECT_OK(al_end_action(aos));
         AL_ASSERT_OK(al_end_action(op));
-    }
-    void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
     }
 
     // Slice-read the AoS; returns its reported size and the single element.
@@ -752,6 +863,57 @@ TEST_P(SliceDynamicAos, LinearInterpolatesEveryLeaf) {
 
 INSTANTIATE_TEST_SUITE_P(
     Backends, SliceDynamicAos, ::testing::ValuesIn(kSliceBackends),
+    [](const ::testing::TestParamInfo<CapBackend>& info) {
+        return std::string(info.param.name);
+    });
+
+// put, then put_slice, of a dynamic AoS (the HLI time_slice pattern): one
+// element through a GLOBAL put, then one element per put_slice. Slice reads
+// first, then the whole AoS through GLOBAL_OP, as in PutSliceMatrix.
+class PutSliceDynamicAos : public SliceDynamicAos {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(open());
+        ASSERT_NO_FATAL_FAILURE(write(/*slice=*/false, 0, 1));
+        ASSERT_NO_FATAL_FAILURE(write(/*slice=*/true, 1, 1));
+        ASSERT_NO_FATAL_FAILURE(write(/*slice=*/true, 2, 1));
+    }
+};
+
+TEST_P(PutSliceDynamicAos, EachElementReadsBackAloneThenAllTogether) {
+    for (int k = 0; k < 3; ++k) {
+        const double t = kT0 + k;
+        double et = -1.0;
+        DynAosElement e{};
+        EXPECT_EQ(slice(t, CLOSEST_INTERP, &et, &e), 1) << "SLICE t=" << t << " AoS size";
+        EXPECT_EQ(et, t) << "SLICE t=" << t << " element time";
+        EXPECT_EQ(e.val, kDynElements[k].val) << "SLICE t=" << t << " val";
+        EXPECT_EQ(e.arr, kDynElements[k].arr) << "SLICE t=" << t << " arr";
+    }
+
+    int op = -1;
+    AL_ASSERT_OK(al_begin_global_action(pctx_, kIds, "", READ_OP, &op));
+    int size = -1;
+    int aos = -1;
+    AL_EXPECT_OK(al_begin_arraystruct_action(op, kDynAos, kDynAosTimebase, &size, &aos));
+    EXPECT_EQ(size, 3) << "GLOBAL AoS size";
+    for (int i = 0; i < size && i < 3; ++i) {
+        std::vector<int>    shape;
+        std::vector<double> v;
+        AL_EXPECT_OK(al_contract::read_data<double>(aos, "time", 0, &shape, &v));
+        EXPECT_EQ(v, std::vector<double>{kT0 + i}) << "GLOBAL element " << i << " time";
+        AL_EXPECT_OK(al_contract::read_data<double>(aos, "val", 0, &shape, &v));
+        EXPECT_EQ(v, std::vector<double>{kDynElements[i].val}) << "GLOBAL element " << i << " val";
+        AL_EXPECT_OK(al_contract::read_data<double>(aos, "arr", 1, &shape, &v));
+        EXPECT_EQ(v, kDynElements[i].arr) << "GLOBAL element " << i << " arr";
+        if (i + 1 < size) AL_EXPECT_OK(al_iterate_over_arraystruct(aos, 1));
+    }
+    if (aos != 0) al_end_action(aos);
+    EXPECT_EQ(al_end_action(op).code, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, PutSliceDynamicAos, ::testing::ValuesIn(kSliceBackends),
     [](const ::testing::TestParamInfo<CapBackend>& info) {
         return std::string(info.param.name);
     });
