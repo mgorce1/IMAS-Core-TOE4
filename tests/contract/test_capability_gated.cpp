@@ -1295,12 +1295,12 @@ TEST_F(Hdf5RaggedAosSlice, LinearAcrossDifferentLengthsReturnsNoData) {
 // The IDS mirrors its fixture: a dynamic AoS whose array lengths (3 + i % 4)
 // and nested static AoS size (1 + i % 3) change in time, a static AoS holding
 // a dynamic signal, and a root signal. Every kind of read (GLOBAL; SLICE in
-// the three modes; TIMERANGE with a target grid, a fixed step, and a plain
-// window) is compared with the same read made without buffering, first on
+// the three modes; TIMERANGE with a target grid, a fixed step, and two plain
+// windows) is compared with the same read made without buffering, first on
 // fresh entries, then all on one open entry. The tiny cap sends every dataset
 // to the hyperslab fallback, and the LINEAR reads of the ion names go through
-// the CHAR branch of HDF5HsSelectionReader::allocateBuffer; no other test
-// reaches either.
+// the CHAR branch of HDF5HsSelectionReader::allocateBuffer; no test outside
+// this fixture reaches either.
 constexpr const char* kRaggedIds = "core_profiles";
 constexpr int kRaggedTimes = 6;
 constexpr int kRaggedLoops = 3;
@@ -1466,7 +1466,8 @@ const std::vector<RaggedRead>& ragged_reads() {
         {"step CLOSEST", TIMERANGE_OP, CLOSEST_INTERP, 1.5, 4.0, {0.5}},
         {"step PREVIOUS", TIMERANGE_OP, PREVIOUS_INTERP, 1.5, 4.0, {0.5}},
         {"step LINEAR", TIMERANGE_OP, LINEAR_INTERP, 1.5, 4.0, {0.5}},
-        {"window", TIMERANGE_OP, UNDEFINED_INTERP, 2.0, 4.0, {}},
+        {"first window", TIMERANGE_OP, UNDEFINED_INTERP, 1.0, 3.0, {}},
+        {"later window", TIMERANGE_OP, UNDEFINED_INTERP, 2.0, 4.0, {}},
     };
     return reads;
 }
@@ -1576,10 +1577,10 @@ protected:
 };
 
 // The GLOBAL, CLOSEST and PREVIOUS references are right, so the comparisons
-// below cannot pass on settings that are wrong the same way. The LINEAR and
-// plain-window reads are only compared between settings: on an AoS whose size
-// changes in time they have defects of their own, whatever the buffering. A
-// CLOSEST tie goes to the later sample.
+// below cannot pass on settings that are wrong the same way. The LINEAR reads
+// and the later window are only compared between settings: on an AoS whose size
+// changes in time they have defects of their own, whatever the buffering (see
+// RaggedAosTimeRangeKnownDefects). A CLOSEST tie goes to the later sample.
 TEST_F(Hdf5ReadBuffering, UnbufferedReadsReturnWhatWasWritten) {
     const std::vector<std::string> dumps = read_all(kNoBuffering, /*one_entry=*/false);
     std::vector<double> stored;
@@ -1596,6 +1597,7 @@ TEST_F(Hdf5ReadBuffering, UnbufferedReadsReturnWhatWasWritten) {
         {"grid PREVIOUS", {1.0, 1.33, 3.4, 6.0}, {0, 0, 2, 5}},
         {"step CLOSEST", {1.5, 2.0, 2.5, 3.0, 3.5, 4.0}, {1, 1, 2, 2, 3, 3}},
         {"step PREVIOUS", {1.5, 2.0, 2.5, 3.0, 3.5, 4.0}, {0, 1, 1, 2, 2, 3}},
+        {"first window", {1.0, 2.0, 3.0}, {0, 1, 2}},
     };
     for (const auto& c : cases) {
         std::size_t j = 0;
@@ -1709,5 +1711,102 @@ INSTANTIATE_TEST_SUITE_P(Buffering, Hdf5ReadBufferingMatrix, ::testing::ValuesIn
                          [](const ::testing::TestParamInfo<BufferingSetting>& info) {
                              return std::string(info.param.name);
                          });
+
+// ---------------------------------------------------------------------------
+// HDF5 time-range reads of an AoS whose size changes in time — KNOWN DEFECTS.
+// ---------------------------------------------------------------------------
+// Both are stable and do not depend on the buffering.
+class RaggedAosTimeRangeKnownDefects : public Hdf5ReadBuffering {
+protected:
+    std::string read_dump(const RaggedRead& r) const {
+        int pctx = -1;
+        EXPECT_EQ(al_begin_dataentry_action(uri("").c_str(), OPEN_PULSE, &pctx).code, 0);
+        const std::string dump = read_ragged(pctx, r);
+        al_close_pulse(pctx, CLOSE_PULSE);
+        return dump;
+    }
+
+    // The lines of one read's dump that start with `prefix`.
+    std::vector<std::string> read_lines(const RaggedRead& r, const std::string& prefix) const {
+        std::istringstream dump(read_dump(r));
+        std::vector<std::string> lines;
+        for (std::string line; std::getline(dump, line);) {
+            if (line.rfind(prefix, 0) == 0) lines.push_back(line);
+        }
+        return lines;
+    }
+
+    const RaggedRead later_window_{"later window", TIMERANGE_OP, UNDEFINED_INTERP, 2.0, 4.0, {}};
+    const RaggedRead linear_grid_{"linear grid", TIMERANGE_OP, LINEAR_INTERP, 3.25, 4.25,
+                                  {3.25, 3.75, 4.25}};
+};
+
+// A window without resampling that starts after the first stored time: the
+// leaves come from the right elements, but the nested AoS sizes are those of
+// the first elements of the file. HDF5Reader::beginReadArraystructAction turns
+// the timed index into a stored element only when resampling; a plain window
+// ignores its start. Ions are lost, or added with fill values.
+TEST_F(RaggedAosTimeRangeKnownDefects, DISABLED_WindowAfterFirstTimeKeepsNestedAosSizes) {
+    EXPECT_EQ(read_dump(later_window_), expected_ragged_dump({2.0, 3.0, 4.0}, {1, 2, 3}));
+}
+
+TEST_F(RaggedAosTimeRangeKnownDefects, WindowAfterFirstTimeCurrentlyShiftsNestedAosSizes) {
+    EXPECT_EQ(read_lines(later_window_, "code"),
+              (std::vector<std::string>{"code [ ] 101 ", "code [ ] 102 ", "code [ ] 103 "}));
+    EXPECT_EQ(read_lines(later_window_, "ion {"),
+              (std::vector<std::string>{"ion {1}", "ion {2}", "ion {3}"}))
+        << "HDF5 now returns other nested sizes — enable "
+           "RaggedAosTimeRangeKnownDefects.DISABLED_WindowAfterFirstTimeKeepsNestedAosSizes "
+           "(HDF5Reader::beginReadArraystructAction ignored the window start)";
+}
+
+// LINEAR resampling between two elements of different lengths (5 then 6, and
+// 6 then 3) must return no data, as a LINEAR slice does (see
+// Hdf5RaggedAosSlice.LinearAcrossDifferentLengthsReturnsNoData). It returns an
+// array of the lower element's length: cut when the upper element is longer,
+// interpolated against fill values (about -1e40, status 0) when it is shorter.
+// HDF5Reader::checkSlicesShapes compares the lower element with itself,
+// because readPersistentShapes_Get ignores the element it is asked for.
+TEST_F(RaggedAosTimeRangeKnownDefects,
+       DISABLED_LinearResamplingAcrossDifferentLengthsReturnsNoData) {
+    EXPECT_EQ(read_lines(linear_grid_, "te ["), std::vector<std::string>(3, "te [ 0 ] "));
+}
+
+// Tripwire: of the shorter case, only the length is pinned, not the values
+// mixed with the fill value.
+TEST_F(RaggedAosTimeRangeKnownDefects, LinearResamplingAcrossDifferentLengthsCurrentlyReturnsData) {
+    const std::vector<std::string> te = read_lines(linear_grid_, "te [");
+    const char* fixed =
+        "HDF5 now handles the length mismatch — enable RaggedAosTimeRangeKnownDefects."
+        "DISABLED_LinearResamplingAcrossDifferentLengthsReturnsNoData "
+        "(HDF5Reader::checkSlicesShapes compared the lower element with itself)";
+    ASSERT_EQ(te.size(), 3u);
+    EXPECT_EQ(te[0], "te [ 5 ] 0 3.25 6.5 9.75 13 ") << fixed;
+    EXPECT_EQ(te[1], "te [ 5 ] 0 3.75 7.5 11.25 15 ") << fixed;
+    EXPECT_EQ(te[2].rfind("te [ 6 ] ", 0), 0u) << te[2] << '\n' << fixed;
+}
+
+// The working case: elements of equal length are interpolated.
+TEST_F(Hdf5SliceReadPaths, LinearResamplingInterpolatesAosElementsOfEqualLength) {
+    write_global(1, [](int op) {
+        int size = 2;
+        int aos = -1;
+        AL_ASSERT_OK(al_begin_arraystruct_action(op, kDynAos, kDynAosTimebase, &size, &aos));
+        AL_EXPECT_OK(write_doubles(aos, "arr", "", kDynElements[0].arr));
+        AL_EXPECT_OK(al_iterate_over_arraystruct(aos, 1));
+        AL_EXPECT_OK(write_doubles(aos, "arr", "", kDynElements[1].arr));
+        AL_EXPECT_OK(al_end_action(aos));
+    });
+    double grid[2] = {1.25, 1.5};
+    int    shape[1] = {2};
+    int    op = -1;
+    AL_ASSERT_OK(al_begin_timerange_action(pctx_, kIds, READ_OP, 1.25, 1.5, grid, shape,
+                                           LINEAR_INTERP, &op));
+    std::ostringstream o;
+    read_aos(o, op, kDynAos, kDynAosTimebase,
+             [&o](int aos) { read_leaf<double>(o, aos, "arr", "", 1); });
+    AL_EXPECT_OK(al_end_action(op));
+    EXPECT_EQ(o.str(), "slices {2}\narr [ 3 ] 2 3 4 \narr [ 3 ] 3 4 5 \n");
+}
 
 }  // namespace
