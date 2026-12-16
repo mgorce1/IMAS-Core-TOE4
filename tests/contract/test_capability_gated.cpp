@@ -577,7 +577,7 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 // ---------------------------------------------------------------------------
-// HDF5 LINEAR slice of a COMPLEX signal — KNOWN DEFECT (decision D2).
+// HDF5 LINEAR slice of a COMPLEX signal — KNOWN DEFECT.
 // ---------------------------------------------------------------------------
 // DataInterpolation::interpolate has LINEAR cases for INTEGER, DOUBLE and
 // CHAR but none for COMPLEX, so the lower sample comes back unchanged, with
@@ -787,16 +787,16 @@ TEST_F(Hdf5SliceAppend, PutThenPutSliceAccumulates) {
 }
 
 // ===========================================================================
-// HDF5 slice read paths touched by #112.
+// HDF5 slice read paths touched by the get_slice memory-leak fix.
 // ===========================================================================
-// #112 changed three HDF5 read paths without adding a C++ test: the
+// That fix changed three HDF5 read paths without adding a C++ test: the
 // inhomogeneous time vector (getTimeVector, homogeneous_time = 0), the
 // second-sample read of a LINEAR slice, and the cache of the per-element
 // "_SHAPE" datasets used when array lengths differ between AoS elements.
 // These tests go through the first and the last and check the data read back;
 // SliceTypeMatrix covers the LINEAR read for numeric types. The CHAR branch
-// of that read (HDF5HsSelectionReader::allocateBuffer, fixed by #109) is not
-// covered here: this base predates the fix.
+// of that read (HDF5HsSelectionReader::allocateBuffer, since fixed upstream)
+// is not covered yet.
 class Hdf5SliceReadPaths : public ::testing::Test {
 protected:
     al_contract::TempBase base_;

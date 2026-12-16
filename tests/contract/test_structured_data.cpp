@@ -497,7 +497,7 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 // DynamicInStatic on a real DD 4.1.1 path: core_sources/source (static AoS)
-// holding source/profiles_1d (dynamic AoS), the case the IO-TRO cited on #17.
+// holding source/profiles_1d (dynamic AoS), the case the IO-TRO cited.
 // Timebases are what IMAS-Python sends without homogeneous time: "" for
 // "source", "profiles_1d/time" for "profiles_1d", "" for the leaves. Real names
 // let MDSplus join, since it resolves every path against its baked model tree.
