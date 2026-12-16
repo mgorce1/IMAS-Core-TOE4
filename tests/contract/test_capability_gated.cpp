@@ -1,20 +1,21 @@
-// Capability-gated operation contract tests (issue #6 / TEST_STRATEGY.md §4 step 4).
+// Capability-gated operation contract tests.
 //
 // Some operations are only meaningful on backends that advertise the matching
-// Cluster-E capability (FUNCTIONALITY_INVENTORY.md — supportsTimeDataInterpolation
-// / supportsTimeRangeOperation). Per decision D4 each such op is tested two ways:
+// backend capability (supportsTimeDataInterpolation / supportsTimeRangeOperation).
+// Each such op is tested two ways:
 //   * POSITIVE where the backend supports it — the op runs and, wherever there is
 //     an oracle, its returned data is asserted exactly (not merely code==0).
 //   * PAIRED-NEGATIVE where it does not — the op must produce the *documented
 //     refusal* (a specific al_status_t error code), never a crash or a silent
 //     success. This puts the capability matrix itself under test at the C ABI
-//     boundary (decision D1: we cannot link the C++ Backend flags directly, so we
-//     assert their only ABI-observable consequence).
+//     boundary (the suite binds only the C ABI and cannot link the C++
+//     Backend flags directly, so we assert their only ABI-observable
+//     consequence).
 //
 // The support columns below were established empirically against the current
 // library (each value has a verified round trip), because two of them contradict
-// the issue's stated assumptions and must follow D2 ("assert the real contract,
-// tag defects as xfail — never freeze folklore"):
+// common assumptions, and the rule is to assert the real contract, tag defects
+// as xfail, never freeze folklore:
 //
 //   op / backend        HDF5   Memory   ASCII   Flexbuffers
 //   slice   (R/W)         y       y*       n         n
@@ -24,13 +25,13 @@
 //   * Memory genuinely supports slice storage + closest/previous/linear slice
 //     reads (src/memory_backend.cpp has full SLICE_OP handling); it is NOT a
 //     paired-negative for slice, even though supportsTimeRangeOperation()==false.
-//     What Memory lacks is time-RANGE operations, gated separately at
-//     src/al_lowlevel.cpp:1053.
+//     What Memory lacks is time-RANGE operations, gated separately in
+//     al_plugin_begin_timerange_action.
 //
-// Refusal codes are the documented, stable part of the contract (D4 "specific
-// error code"):
+// Refusal codes are the documented, stable part of the contract (a specific
+// error code):
 //   * timerange on an unsupporting backend  -> LOWLEVEL_ERR
-//     (src/al_lowlevel.cpp:1053-1055, ALLowlevelException)
+//     (al_plugin_begin_timerange_action throws ALLowlevelException)
 //   * slice / list_filled_paths unsupported -> BACKEND_ERR
 //     (backend beginAction / list_filled_paths throw ALBackendException)
 
@@ -65,7 +66,7 @@ constexpr double kT0 = 1.0, kT1 = 2.0;
 constexpr double kV0 = 10.0, kV1 = 20.0;
 
 // ---------------------------------------------------------------------------
-// Backend capability descriptor for the always-on tier (decision D4).
+// Backend capability descriptor for the always-on tier.
 // ---------------------------------------------------------------------------
 struct CapBackend {
     int         id;
@@ -90,16 +91,16 @@ const CapBackend kBackends[] = {
     {FLEXBUFFERS_BACKEND, "Flexbuffers", /*on_disk=*/true,
      /*slice=*/false, /*timerange=*/false, /*listpaths=*/false},
 #ifdef AL_CONTRACT_HAVE_MDSPLUS
-    // Confirmed empirically (issue #14): seed_signal's fields ("ip" as a
+    // Confirmed empirically: seed_signal's fields ("ip" as a
     // top-level dynamic leaf of "magnetics", timebase "time") are real DD
     // paths, so this fixture is fully applicable, unlike AosMatrix/
     // EquilibriumSeedMatrix above. supportsTimeDataInterpolation() is
-    // unconditionally true (src/mdsplus/mdsplus_backend.h:255-257) and slice
+    // unconditionally true (mdsplus_backend.h) and slice
     // read genuinely round-trips (CLOSEST/read gave back the written value).
     // supportsTimeRangeOperation() is unconditionally false
-    // (src/mdsplus/mdsplus_backend.cpp:5444-5446) -> LOWLEVEL_ERR, matching
+    // (MDSplusBackend::supportsTimeRangeOperation) -> LOWLEVEL_ERR, matching
     // the always-on non-HDF5 backends. list_filled_paths throws
-    // unconditionally (src/mdsplus/mdsplus_backend.cpp:4956-4958) -> BACKEND_ERR.
+    // unconditionally (MDSplusBackend::list_filled_paths) -> BACKEND_ERR.
     {MDSPLUS_BACKEND, "Mdsplus", /*on_disk=*/true, /*slice=*/true,
      /*timerange=*/false, /*listpaths=*/false},
 #endif
@@ -172,7 +173,7 @@ protected:
 
 // --- timerange: positive on HDF5, paired-negative (LOWLEVEL_ERR) elsewhere ---
 // Directly asserts supportsTimeRangeOperation() through its sole ABI
-// manifestation (the guard at src/al_lowlevel.cpp:1053).
+// manifestation (the guard in al_plugin_begin_timerange_action).
 TEST_P(CapabilityMatrix, TimeRangeReadPositiveOrRefused) {
     const CapBackend b = GetParam();
     int pctx = -1;
@@ -197,7 +198,7 @@ TEST_P(CapabilityMatrix, TimeRangeReadPositiveOrRefused) {
     } else {
         EXPECT_NE(s.code, 0) << "unsupporting backend must refuse timerange";
         EXPECT_EQ(s.code, LOWLEVEL_ERR)
-            << "documented refusal is LOWLEVEL_ERR (al_lowlevel.cpp:1053)";
+            << "documented refusal is LOWLEVEL_ERR";
     }
     al_close_pulse(pctx, CLOSE_PULSE);
 }
@@ -226,7 +227,7 @@ TEST_P(CapabilityMatrix, SliceReadPositiveOrRefused) {
 }
 
 // --- slice WRITE (append via UNDEFINED_TIME): accepted iff the backend slices --
-// The issue calls out append/replace via UNDEFINED_TIME specifically; this pins
+// Append/replace via UNDEFINED_TIME is the slice-write use case; this pins
 // that begin-slice-for-write is accepted where supported and refused where not.
 TEST_P(CapabilityMatrix, SliceWriteBeginPositiveOrRefused) {
     const CapBackend b = GetParam();
@@ -257,7 +258,7 @@ TEST_P(CapabilityMatrix, ListFilledPathsPositiveOrRefused) {
     if (b.listpaths) {
         AL_EXPECT_OK(s);
         ASSERT_GE(n, 0);
-        // The caller owns the list and every string (al_lowlevel.h:499).
+        // The caller owns the list and every string (al_list_filled_paths doc).
         std::set<std::string> got;
         for (int i = 0; i < n; ++i) {
             got.insert(paths[i]);
@@ -757,7 +758,7 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 // ---------------------------------------------------------------------------
-// HDF5 LINEAR slice of a COMPLEX signal — KNOWN DEFECT (decision D2).
+// HDF5 LINEAR slice of a COMPLEX signal — KNOWN DEFECT.
 // ---------------------------------------------------------------------------
 // DataInterpolation::interpolate has LINEAR cases for INTEGER, DOUBLE and
 // CHAR but none for COMPLEX, so the lower sample comes back unchanged, with
@@ -789,7 +790,7 @@ TEST(SliceKnownDefects, Hdf5ComplexLinearCurrentlyReturnsLowerSample) {
 // HDF5-only positive detail: slice interpolation modes + timerange resampling.
 // ===========================================================================
 // These carry the real interpolation oracle (CLOSEST / PREVIOUS / LINEAR and the
-// with/without-dtime timerange forms the issue enumerates). They run only on the
+// with/without-dtime timerange forms). They run only on the
 // one always-on backend that supports interpolation; the paired-negative half is
 // already covered by CapabilityMatrix above.
 class Hdf5TimeDependent : public ::testing::Test {
@@ -1043,7 +1044,7 @@ TEST_F(Hdf5TimeRangeBounds, NonUniformGridInEachMode) {
 }
 
 // A slice READ with UNDEFINED_INTERP is a documented refusal (an interp mode is
-// required for reads). Pins the CONTEXT_ERR contract (src/al_context.cpp:347).
+// required for reads). Pins the CONTEXT_ERR contract (OperationContext ctor).
 TEST_F(Hdf5TimeDependent, SliceReadWithoutInterpModeIsRejected) {
     int op = -1;
     al_status_t s = al_begin_slice_action(pctx_, kIds, READ_OP, 1.5, UNDEFINED_INTERP, &op);
@@ -1052,15 +1053,15 @@ TEST_F(Hdf5TimeDependent, SliceReadWithoutInterpModeIsRejected) {
 }
 
 // ===========================================================================
-// Slice append via UNDEFINED_TIME — KNOWN DEFECT (decision D2).
+// Slice append via UNDEFINED_TIME — KNOWN DEFECT.
 // ===========================================================================
-// The issue calls for slice "append/replace via UNDEFINED_TIME". Appending
-// works on HDF5, except for the very first put_slice on an empty IDS: the
-// next put_slice overwrites it. Measured: three put_slices on an empty IDS
-// read back {20, 30}; a GLOBAL put of t=1.0 followed by two put_slices reads
-// back {10, 20, 30}. Per D2 the correct contract is asserted (as an
-// expected-fail) with a current-behavior tripwire; the working path (put,
-// then put_slice) is pinned as a positive test.
+// Slices are appended or replaced via UNDEFINED_TIME. Appending works on
+// HDF5, except for the very first put_slice on an empty IDS: the next
+// put_slice overwrites it. Measured: three put_slices on an empty IDS read
+// back {20, 30}; a GLOBAL put of t=1.0 followed by two put_slices reads back
+// {10, 20, 30}. The correct contract is asserted (as an expected-fail) with a
+// current-behavior tripwire; the working path (put, then put_slice) is pinned
+// as a positive test.
 class Hdf5SliceAppend : public ::testing::Test {
 protected:
     al_contract::TempBase base_;
@@ -1156,16 +1157,16 @@ TEST_F(Hdf5SliceAppend, PutThenPutSliceAccumulates) {
 }
 
 // ===========================================================================
-// HDF5 slice read paths touched by #112.
+// HDF5 slice read paths touched by the get_slice memory-leak fix.
 // ===========================================================================
-// #112 changed three HDF5 read paths without adding a C++ test: the
+// That fix changed three HDF5 read paths without adding a C++ test: the
 // inhomogeneous time vector (getTimeVector, homogeneous_time = 0), the
 // second-sample read of a LINEAR slice, and the cache of the per-element
 // "_SHAPE" datasets used when array lengths differ between AoS elements.
 // These tests go through the first and the last and check the data read back;
 // SliceTypeMatrix covers the LINEAR read for numeric types. The CHAR branch
-// of that read (HDF5HsSelectionReader::allocateBuffer, fixed by #109) is not
-// covered here: this base predates the fix.
+// of that read (HDF5HsSelectionReader::allocateBuffer, since fixed upstream)
+// is not covered yet.
 class Hdf5SliceReadPaths : public ::testing::Test {
 protected:
     al_contract::TempBase base_;
