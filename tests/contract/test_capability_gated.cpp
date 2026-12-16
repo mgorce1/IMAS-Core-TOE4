@@ -1314,8 +1314,10 @@ int    ragged_ions(int i) { return 1 + i % 3; }
 int    ragged_code(int i) { return 100 + i; }
 double ragged_z(int k) { return k + 1.0; }
 double ragged_flux(int loop, int i) { return loop + ragged_time(i) * ragged_time(i); }
+// The first name is constant in time: LINEAR returns a string only when both
+// samples hold the same one.
 std::string ragged_ion_name(int i, int k) {
-    return "ion" + std::to_string(k) + "_" + std::to_string(i);
+    return k == 0 ? "ion0" : "ion" + std::to_string(k) + "_" + std::to_string(i);
 }
 std::string ragged_loop_name(int loop) { return "loop" + std::to_string(loop); }
 std::vector<double> ragged_rho(int i) {
@@ -1496,7 +1498,7 @@ protected:
     void SetUp() override {
         int pctx = -1;
         ASSERT_EQ(al_begin_dataentry_action(uri("").c_str(), FORCE_CREATE_PULSE, &pctx).code, 0);
-        write_ragged_ids(pctx);
+        write_ragged_ids(pctx, kRaggedIds, /*first=*/0);
         al_close_pulse(pctx, CLOSE_PULSE);
     }
 
@@ -1522,24 +1524,24 @@ protected:
         return dumps;
     }
 
-private:
-    static void write_ragged_ids(int pctx) {
+    // Writes the elements from `first` to the last one.
+    static void write_ragged_ids(int pctx, const char* ids, int first) {
         int op = -1;
-        ASSERT_EQ(al_begin_global_action(pctx, kRaggedIds, "", WRITE_OP, &op).code, 0);
+        ASSERT_EQ(al_begin_global_action(pctx, ids, "", WRITE_OP, &op).code, 0);
         int ht = 1;
         AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
         std::vector<double> times, ip;
-        for (int i = 0; i < kRaggedTimes; ++i) {
+        for (int i = first; i < kRaggedTimes; ++i) {
             times.push_back(ragged_time(i));
             ip.push_back(ragged_ip(i));
         }
         AL_EXPECT_OK(write_doubles(op, kTimebase, kTimebase, times));
         AL_EXPECT_OK(write_doubles(op, "global/ip", "/time", ip));
 
-        int n = kRaggedTimes;
+        int n = kRaggedTimes - first;
         int p1d = -1;
         AL_ASSERT_OK(al_begin_arraystruct_action(op, "profiles_1d", "/time", &n, &p1d));
-        for (int i = 0; i < kRaggedTimes; ++i) {
+        for (int i = first; i < kRaggedTimes; ++i) {
             AL_EXPECT_OK(al_contract::write_data<double>(p1d, "grid/rho", {ragged_length(i)}, ragged_rho(i)));
             AL_EXPECT_OK(al_contract::write_data<double>(p1d, "te", {ragged_length(i)}, ragged_te(i)));
             AL_EXPECT_OK(al_contract::write_int_scalar(p1d, "code", ragged_code(i)));
@@ -1563,7 +1565,7 @@ private:
         AL_ASSERT_OK(al_begin_arraystruct_action(op, "loop", "", &loops, &loop));
         for (int l = 0; l < kRaggedLoops; ++l) {
             std::vector<double> flux;
-            for (int i = 0; i < kRaggedTimes; ++i) flux.push_back(ragged_flux(l, i));
+            for (int i = first; i < kRaggedTimes; ++i) flux.push_back(ragged_flux(l, i));
             AL_EXPECT_OK(al_contract::write_char_array(loop, "name", ragged_loop_name(l)));
             AL_EXPECT_OK(write_doubles(loop, "flux", "/time", flux));
             if (l + 1 < kRaggedLoops) AL_EXPECT_OK(al_iterate_over_arraystruct(loop, 1));
@@ -1600,6 +1602,31 @@ TEST_F(Hdf5ReadBuffering, UnbufferedReadsReturnWhatWasWritten) {
         while (j < dumps.size() && std::string(ragged_reads()[j].name) != c.read) ++j;
         ASSERT_LT(j, dumps.size()) << c.read;
         EXPECT_EQ(dumps[j], expected_ragged_dump(c.times, c.elements)) << c.read;
+    }
+    ASSERT_STREQ(ragged_reads()[3].name, "slice LINEAR");
+    EXPECT_NE(dumps[3].find("name [ 4 ] ion0\n"), std::string::npos) << dumps[3];
+}
+
+// The "_SHAPE" caches are keyed by path, without the occurrence, so two
+// occurrences read on one entry would mix their shapes if the caches outlived
+// the read operation (HDF5Reader::close_datasets). The second one starts at
+// element 1: every length and nested size differs.
+TEST_F(Hdf5ReadBuffering, OccurrencesOnOneEntryKeepTheirOwnShapes) {
+    const std::string second = std::string(kRaggedIds) + "/1";
+    int pctx = -1;
+    ASSERT_EQ(al_begin_dataentry_action(uri("").c_str(), OPEN_PULSE, &pctx).code, 0);
+    write_ragged_ids(pctx, second.c_str(), /*first=*/1);
+    al_close_pulse(pctx, CLOSE_PULSE);
+
+    for (const char* options : {kNoBuffering, "", kTinyCap}) {
+        SCOPED_TRACE(options);
+        ASSERT_EQ(al_begin_dataentry_action(uri(options).c_str(), OPEN_PULSE, &pctx).code, 0);
+        read_ragged(pctx, ragged_reads()[0]);
+        int op = -1;
+        ASSERT_EQ(al_begin_global_action(pctx, second.c_str(), "", READ_OP, &op).code, 0);
+        EXPECT_EQ(dump_ragged_ids(op), expected_ragged_dump({2.0, 3.0, 4.0, 5.0, 6.0}, {1, 2, 3, 4, 5}));
+        AL_EXPECT_OK(al_end_action(op));
+        al_close_pulse(pctx, CLOSE_PULSE);
     }
 }
 
@@ -1673,8 +1700,7 @@ TEST_P(Hdf5ReadBufferingMatrix, FreshEntriesMatchUnbufferedReads) {
     expect_same_as_unbuffered(/*one_entry=*/false);
 }
 
-// The "_SHAPE" datasets are cached per read operation and dropped at its end
-// (HDF5Reader::close_datasets), so mixed reads on one entry must not leak state.
+// Mixed reads on one entry must not leak state from one operation to the next.
 TEST_P(Hdf5ReadBufferingMatrix, OneEntryMatchesUnbufferedReads) {
     expect_same_as_unbuffered(/*one_entry=*/true);
 }
