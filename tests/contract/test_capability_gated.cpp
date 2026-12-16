@@ -44,9 +44,12 @@
 
 #include <complex>
 #include <cstdlib>
+#include <iomanip>
 #include <set>
+#include <sstream>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 using al_contract::PulseId;
@@ -1166,7 +1169,7 @@ TEST_F(Hdf5SliceAppend, PutThenPutSliceAccumulates) {
 // These tests go through the first and the last and check the data read back;
 // SliceTypeMatrix covers the LINEAR read for numeric types. The CHAR branch
 // of that read (HDF5HsSelectionReader::allocateBuffer, since fixed upstream)
-// is not covered yet.
+// is reached by the LINEAR string reads of Hdf5ReadBufferingMatrix, below.
 class Hdf5SliceReadPaths : public ::testing::Test {
 protected:
     al_contract::TempBase base_;
@@ -1277,5 +1280,408 @@ TEST_F(Hdf5RaggedAosSlice, ClosestKeepsEachElementLength) {
 TEST_F(Hdf5RaggedAosSlice, LinearAcrossDifferentLengthsReturnsNoData) {
     EXPECT_TRUE(slice_arr(1.5, LINEAR_INTERP).empty());
 }
+
+// ===========================================================================
+// HDF5 read buffering (hdf5_read_buffering, hdf5_read_buffer_max).
+// ===========================================================================
+// Read buffering loads a whole dataset once and serves the next requests from
+// memory. Upstream now decides it per read: only a GLOBAL read may buffer
+// time-dependent data (fullReadBufferingAllowed in the HDF5 reader), and a
+// dataset larger than hdf5_read_buffer_max is read by hyperslab instead
+// (HDF5DataSetHandler::readData). Memory and speed may change, the data read
+// back must not. This ports the upstream Python test of that change, which is
+// skipped when IMAS-Python is not installed.
+//
+// The IDS mirrors its fixture: a dynamic AoS whose array lengths (3 + i % 4)
+// and nested static AoS size (1 + i % 3) change in time, a static AoS holding
+// a dynamic signal, and a root signal. Every kind of read (GLOBAL; SLICE in
+// the three modes; TIMERANGE with a target grid, a fixed step, and a plain
+// window) is compared with the same read made without buffering, first on
+// fresh entries, then all on one open entry. The tiny cap sends every dataset
+// to the hyperslab fallback, and the LINEAR reads of the ion names go through
+// the CHAR branch of HDF5HsSelectionReader::allocateBuffer; no other test
+// reaches either.
+constexpr const char* kRaggedIds = "core_profiles";
+constexpr int kRaggedTimes = 6;
+constexpr int kRaggedLoops = 3;
+constexpr const char* kNoBuffering = ";hdf5_read_buffering=no";
+constexpr const char* kTinyCap = ";hdf5_read_buffer_max=0.000001";  // every dataset is over the cap
+
+double ragged_time(int i) { return 1.0 + i; }
+double ragged_ip(int i) { return 1e6 * (2.0 + i); }
+int    ragged_length(int i) { return 3 + i % 4; }
+int    ragged_ions(int i) { return 1 + i % 3; }
+int    ragged_code(int i) { return 100 + i; }
+double ragged_z(int k) { return k + 1.0; }
+double ragged_flux(int loop, int i) { return loop + ragged_time(i) * ragged_time(i); }
+std::string ragged_ion_name(int i, int k) {
+    return "ion" + std::to_string(k) + "_" + std::to_string(i);
+}
+std::string ragged_loop_name(int loop) { return "loop" + std::to_string(loop); }
+std::vector<double> ragged_rho(int i) {
+    std::vector<double> v;
+    for (int k = 0; k < ragged_length(i); ++k) v.push_back(k / double(ragged_length(i) - 1));
+    return v;
+}
+std::vector<double> ragged_te(int i) {
+    std::vector<double> v;
+    for (int k = 0; k < ragged_length(i); ++k) v.push_back((i + 1.0) * k);
+    return v;
+}
+std::vector<double> ragged_density(int i, int k) {
+    return std::vector<double>(ragged_length(i), (k + 1.0) * i);
+}
+
+al_status_t write_doubles(int ctx, const char* path, const char* timebase,
+                          const std::vector<double>& v) {
+    int shape[1] = {static_cast<int>(v.size())};
+    return al_write_data(ctx, path, timebase, const_cast<double*>(v.data()), DOUBLE_DATA, 1, shape);
+}
+
+// One line of a dump: path, shape, then the values (17 digits, so any
+// difference shows; strings as text).
+template <class T>
+void put_leaf(std::ostringstream& o, const char* path, const std::vector<int>& shape,
+              const T* values, std::size_t n) {
+    o << path << " [ ";
+    for (int d : shape) o << d << ' ';
+    o << "] ";
+    if constexpr (std::is_same_v<T, char>) {
+        o << std::string(values, n);
+    } else {
+        for (std::size_t j = 0; j < n; ++j) o << values[j] << ' ';
+    }
+    o << '\n';
+}
+
+template <class T>
+void read_leaf(std::ostringstream& o, int ctx, const char* path, const char* timebase, int rank) {
+    T     scalar{};
+    void* buf = rank == 0 ? &scalar : nullptr;
+    int   size[MAXDIM] = {0};
+    const al_status_t s =
+        al_read_data(ctx, path, timebase, &buf, al_contract::DType<T>::value, rank, size);
+    EXPECT_TRUE(al_contract::IsOk(s)) << path;
+    const std::vector<int> shape(size, size + rank);
+    const std::size_t n = (s.code != 0 || buf == nullptr) ? 0 : al_contract::element_count(shape);
+    put_leaf(o, path, shape, static_cast<const T*>(buf), n);
+    if (rank > 0) free(buf);
+}
+
+// Opens an AoS, appends its size, and runs `element` on each element.
+template <class F>
+void read_aos(std::ostringstream& o, int ctx, const char* path, const char* timebase, F element) {
+    int n = 0;
+    int aos = -1;
+    AL_ASSERT_OK(al_begin_arraystruct_action(ctx, path, timebase, &n, &aos));
+    o << path << " {" << n << "}\n";
+    for (int i = 0; i < n; ++i) {
+        element(aos);
+        if (i + 1 < n) AL_EXPECT_OK(al_iterate_over_arraystruct(aos, 1));
+    }
+    if (n > 0) AL_EXPECT_OK(al_end_action(aos));
+}
+
+// Everything one read operation returns, as text.
+std::string dump_ragged_ids(int op) {
+    std::ostringstream o;
+    o << std::setprecision(17);
+    read_leaf<double>(o, op, kTimebase, kTimebase, 1);
+    read_leaf<double>(o, op, "global/ip", "/time", 1);
+    read_aos(o, op, "profiles_1d", "/time", [&o](int p1d) {
+        read_leaf<double>(o, p1d, "grid/rho", "", 1);
+        read_leaf<double>(o, p1d, "te", "", 1);
+        read_leaf<int>(o, p1d, "code", "", 0);
+        read_aos(o, p1d, "ion", "", [&o](int ion) {
+            read_leaf<char>(o, ion, "name", "", 1);
+            read_leaf<double>(o, ion, "z", "", 0);
+            read_leaf<double>(o, ion, "density", "", 1);
+        });
+    });
+    read_aos(o, op, "loop", "", [&o](int loop) {
+        read_leaf<char>(o, loop, "name", "", 1);
+        read_leaf<double>(o, loop, "flux", "/time", 1);
+    });
+    return o.str();
+}
+
+// The dump a correct read returns when it selects the stored elements
+// `elements`, reported at `times`.
+std::string expected_ragged_dump(const std::vector<double>& times, const std::vector<int>& elements) {
+    std::ostringstream o;
+    o << std::setprecision(17);
+    const std::vector<int> n = {static_cast<int>(elements.size())};
+    std::vector<double> ip;
+    for (int i : elements) ip.push_back(ragged_ip(i));
+    put_leaf(o, kTimebase, n, times.data(), times.size());
+    put_leaf(o, "global/ip", n, ip.data(), ip.size());
+    o << "profiles_1d {" << elements.size() << "}\n";
+    for (int i : elements) {
+        const std::vector<double> rho = ragged_rho(i), te = ragged_te(i);
+        const int code = ragged_code(i);
+        put_leaf(o, "grid/rho", {ragged_length(i)}, rho.data(), rho.size());
+        put_leaf(o, "te", {ragged_length(i)}, te.data(), te.size());
+        put_leaf(o, "code", {}, &code, 1);
+        o << "ion {" << ragged_ions(i) << "}\n";
+        for (int k = 0; k < ragged_ions(i); ++k) {
+            const std::string name = ragged_ion_name(i, k);
+            const double z = ragged_z(k);
+            const std::vector<double> density = ragged_density(i, k);
+            put_leaf(o, "name", {static_cast<int>(name.size())}, name.data(), name.size());
+            put_leaf(o, "z", {}, &z, 1);
+            put_leaf(o, "density", {ragged_length(i)}, density.data(), density.size());
+        }
+    }
+    o << "loop {" << kRaggedLoops << "}\n";
+    for (int loop = 0; loop < kRaggedLoops; ++loop) {
+        const std::string name = ragged_loop_name(loop);
+        std::vector<double> flux;
+        for (int i : elements) flux.push_back(ragged_flux(loop, i));
+        put_leaf(o, "name", {static_cast<int>(name.size())}, name.data(), name.size());
+        put_leaf(o, "flux", n, flux.data(), flux.size());
+    }
+    return o.str();
+}
+
+struct RaggedRead {
+    const char*         name;
+    int                 range;   // GLOBAL_OP, SLICE_OP or TIMERANGE_OP
+    int                 interp;
+    double              time;    // slice time, or window start
+    double              tmax;
+    std::vector<double> dtime;   // TIMERANGE: target grid, fixed step, or none
+};
+
+const std::vector<RaggedRead>& ragged_reads() {
+    static const std::vector<RaggedRead> reads = {
+        {"get", GLOBAL_OP, UNDEFINED_INTERP, 0.0, 0.0, {}},
+        {"slice CLOSEST", SLICE_OP, CLOSEST_INTERP, 3.45, 0.0, {}},
+        {"slice PREVIOUS", SLICE_OP, PREVIOUS_INTERP, 3.45, 0.0, {}},
+        {"slice LINEAR", SLICE_OP, LINEAR_INTERP, 3.45, 0.0, {}},
+        {"grid CLOSEST", TIMERANGE_OP, CLOSEST_INTERP, 1.0, 6.0, {1.0, 1.33, 3.4, 6.0}},
+        {"grid PREVIOUS", TIMERANGE_OP, PREVIOUS_INTERP, 1.0, 6.0, {1.0, 1.33, 3.4, 6.0}},
+        {"grid LINEAR", TIMERANGE_OP, LINEAR_INTERP, 1.0, 6.0, {1.0, 1.33, 3.4, 6.0}},
+        {"step CLOSEST", TIMERANGE_OP, CLOSEST_INTERP, 1.5, 4.0, {0.5}},
+        {"step PREVIOUS", TIMERANGE_OP, PREVIOUS_INTERP, 1.5, 4.0, {0.5}},
+        {"step LINEAR", TIMERANGE_OP, LINEAR_INTERP, 1.5, 4.0, {0.5}},
+        {"window", TIMERANGE_OP, UNDEFINED_INTERP, 2.0, 4.0, {}},
+    };
+    return reads;
+}
+
+std::string read_ragged(int pctx, const RaggedRead& r) {
+    SCOPED_TRACE(r.name);
+    int op = -1;
+    al_status_t s;
+    if (r.range == GLOBAL_OP) {
+        s = al_begin_global_action(pctx, kRaggedIds, "", READ_OP, &op);
+    } else if (r.range == SLICE_OP) {
+        s = al_begin_slice_action(pctx, kRaggedIds, READ_OP, r.time, r.interp, &op);
+    } else {
+        int shape[1] = {static_cast<int>(r.dtime.size())};
+        s = al_begin_timerange_action(pctx, kRaggedIds, READ_OP, r.time, r.tmax,
+                                      r.dtime.empty() ? nullptr : r.dtime.data(), shape, r.interp, &op);
+    }
+    EXPECT_TRUE(al_contract::IsOk(s));
+    if (s.code != 0) return "";
+    const std::string dump = dump_ragged_ids(op);
+    AL_EXPECT_OK(al_end_action(op));
+    return dump;
+}
+
+class Hdf5ReadBuffering : public ::testing::Test {
+protected:
+    al_contract::TempBase base_;
+
+    void SetUp() override {
+        int pctx = -1;
+        ASSERT_EQ(al_begin_dataentry_action(uri("").c_str(), FORCE_CREATE_PULSE, &pctx).code, 0);
+        write_ragged_ids(pctx);
+        al_close_pulse(pctx, CLOSE_PULSE);
+    }
+
+    // A "path=" URI: a legacy URI would lose the options (see
+    // DataEntryContext::buildURIFromLegacy).
+    std::string uri(const std::string& options) const {
+        return al_contract::hdf5_uri_for(base_.str()) + options;
+    }
+
+    // Every read of ragged_reads(), each on a fresh entry, or all on one entry.
+    std::vector<std::string> read_all(const std::string& options, bool one_entry) const {
+        std::vector<std::string> dumps;
+        int pctx = -1;
+        for (const RaggedRead& r : ragged_reads()) {
+            if (pctx < 0) EXPECT_EQ(al_begin_dataentry_action(uri(options).c_str(), OPEN_PULSE, &pctx).code, 0);
+            dumps.push_back(read_ragged(pctx, r));
+            if (!one_entry) {
+                al_close_pulse(pctx, CLOSE_PULSE);
+                pctx = -1;
+            }
+        }
+        if (pctx >= 0) al_close_pulse(pctx, CLOSE_PULSE);
+        return dumps;
+    }
+
+private:
+    static void write_ragged_ids(int pctx) {
+        int op = -1;
+        ASSERT_EQ(al_begin_global_action(pctx, kRaggedIds, "", WRITE_OP, &op).code, 0);
+        int ht = 1;
+        AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
+        std::vector<double> times, ip;
+        for (int i = 0; i < kRaggedTimes; ++i) {
+            times.push_back(ragged_time(i));
+            ip.push_back(ragged_ip(i));
+        }
+        AL_EXPECT_OK(write_doubles(op, kTimebase, kTimebase, times));
+        AL_EXPECT_OK(write_doubles(op, "global/ip", "/time", ip));
+
+        int n = kRaggedTimes;
+        int p1d = -1;
+        AL_ASSERT_OK(al_begin_arraystruct_action(op, "profiles_1d", "/time", &n, &p1d));
+        for (int i = 0; i < kRaggedTimes; ++i) {
+            AL_EXPECT_OK(al_contract::write_data<double>(p1d, "grid/rho", {ragged_length(i)}, ragged_rho(i)));
+            AL_EXPECT_OK(al_contract::write_data<double>(p1d, "te", {ragged_length(i)}, ragged_te(i)));
+            AL_EXPECT_OK(al_contract::write_int_scalar(p1d, "code", ragged_code(i)));
+            int ions = ragged_ions(i);
+            int ion = -1;
+            AL_ASSERT_OK(al_begin_arraystruct_action(p1d, "ion", "", &ions, &ion));
+            for (int k = 0; k < ragged_ions(i); ++k) {
+                AL_EXPECT_OK(al_contract::write_char_array(ion, "name", ragged_ion_name(i, k)));
+                AL_EXPECT_OK(al_contract::write_data<double>(ion, "z", {}, {ragged_z(k)}));
+                AL_EXPECT_OK(al_contract::write_data<double>(ion, "density", {ragged_length(i)},
+                                                             ragged_density(i, k)));
+                if (k + 1 < ragged_ions(i)) AL_EXPECT_OK(al_iterate_over_arraystruct(ion, 1));
+            }
+            AL_EXPECT_OK(al_end_action(ion));
+            if (i + 1 < kRaggedTimes) AL_EXPECT_OK(al_iterate_over_arraystruct(p1d, 1));
+        }
+        AL_EXPECT_OK(al_end_action(p1d));
+
+        int loops = kRaggedLoops;
+        int loop = -1;
+        AL_ASSERT_OK(al_begin_arraystruct_action(op, "loop", "", &loops, &loop));
+        for (int l = 0; l < kRaggedLoops; ++l) {
+            std::vector<double> flux;
+            for (int i = 0; i < kRaggedTimes; ++i) flux.push_back(ragged_flux(l, i));
+            AL_EXPECT_OK(al_contract::write_char_array(loop, "name", ragged_loop_name(l)));
+            AL_EXPECT_OK(write_doubles(loop, "flux", "/time", flux));
+            if (l + 1 < kRaggedLoops) AL_EXPECT_OK(al_iterate_over_arraystruct(loop, 1));
+        }
+        AL_EXPECT_OK(al_end_action(loop));
+        AL_ASSERT_OK(al_end_action(op));
+    }
+};
+
+// The GLOBAL, CLOSEST and PREVIOUS references are right, so the comparisons
+// below cannot pass on settings that are wrong the same way. The LINEAR and
+// plain-window reads are only compared between settings: on an AoS whose size
+// changes in time they have defects of their own, whatever the buffering. A
+// CLOSEST tie goes to the later sample.
+TEST_F(Hdf5ReadBuffering, UnbufferedReadsReturnWhatWasWritten) {
+    const std::vector<std::string> dumps = read_all(kNoBuffering, /*one_entry=*/false);
+    std::vector<double> stored;
+    for (int i = 0; i < kRaggedTimes; ++i) stored.push_back(ragged_time(i));
+    const struct {
+        const char*         read;
+        std::vector<double> times;
+        std::vector<int>    elements;
+    } cases[] = {
+        {"get", stored, {0, 1, 2, 3, 4, 5}},
+        {"slice CLOSEST", {3.0}, {2}},
+        {"slice PREVIOUS", {3.0}, {2}},
+        {"grid CLOSEST", {1.0, 1.33, 3.4, 6.0}, {0, 0, 2, 5}},
+        {"grid PREVIOUS", {1.0, 1.33, 3.4, 6.0}, {0, 0, 2, 5}},
+        {"step CLOSEST", {1.5, 2.0, 2.5, 3.0, 3.5, 4.0}, {1, 1, 2, 2, 3, 3}},
+        {"step PREVIOUS", {1.5, 2.0, 2.5, 3.0, 3.5, 4.0}, {0, 1, 1, 2, 2, 3}},
+    };
+    for (const auto& c : cases) {
+        std::size_t j = 0;
+        while (j < dumps.size() && std::string(ragged_reads()[j].name) != c.read) ++j;
+        ASSERT_LT(j, dumps.size()) << c.read;
+        EXPECT_EQ(dumps[j], expected_ragged_dump(c.times, c.elements)) << c.read;
+    }
+}
+
+// The only empty dataset the C ABI can create is an empty list of strings:
+// Lowlevel::data_has_non_zero_shape drops every other size-0 write (IMAS-4948).
+// Lists of strings are never buffered, so the empty-dataset guard of
+// HDF5DataSetHandler::fullBufferFits stays out of reach. The row width returned
+// for an empty list is not checked.
+TEST_F(Hdf5ReadBuffering, EmptyStringListReadsBackEmpty) {
+    int pctx = -1;
+    int op = -1;
+    ASSERT_EQ(al_begin_dataentry_action(uri("").c_str(), OPEN_PULSE, &pctx).code, 0);
+    ASSERT_EQ(al_begin_global_action(pctx, kIds, "", WRITE_OP, &op).code, 0);
+    char unused[4] = {'a', 'b', 'c', 'd'};
+    int  empty[2] = {0, 4};
+    AL_EXPECT_OK(al_contract::write_int_scalar(op, kHomogTime, 2));
+    AL_EXPECT_OK(al_write_data(op, "names", "", unused, CHAR_DATA, 2, empty));
+    AL_EXPECT_OK(al_end_action(op));
+
+    // The dataset exists: reading a field never written looks the same.
+    char** paths = nullptr;
+    int    n = 0;
+    AL_EXPECT_OK(al_list_filled_paths(pctx, kIds, &paths, &n));
+    std::set<std::string> filled;
+    for (int i = 0; i < n; ++i) {
+        filled.insert(paths[i]);
+        free(paths[i]);
+    }
+    free(paths);
+    EXPECT_EQ(filled.count("names"), 1u);
+    al_close_pulse(pctx, CLOSE_PULSE);
+
+    for (const char* options : {kNoBuffering, "", kTinyCap}) {
+        SCOPED_TRACE(options);
+        ASSERT_EQ(al_begin_dataentry_action(uri(options).c_str(), OPEN_PULSE, &pctx).code, 0);
+        ASSERT_EQ(al_begin_global_action(pctx, kIds, "", READ_OP, &op).code, 0);
+        void* buf = nullptr;
+        int   size[MAXDIM] = {-1, -1};
+        AL_EXPECT_OK(al_read_data(op, "names", "", &buf, CHAR_DATA, 2, size));
+        EXPECT_EQ(size[0], 0);
+        free(buf);
+        AL_EXPECT_OK(al_end_action(op));
+        al_close_pulse(pctx, CLOSE_PULSE);
+    }
+}
+
+struct BufferingSetting {
+    const char* name;
+    const char* options;
+};
+const BufferingSetting kBufferingSettings[] = {
+    {"Default", ""},
+    {"TinyCap", kTinyCap},
+};
+void PrintTo(const BufferingSetting& s, std::ostream* os) { *os << s.name; }
+
+class Hdf5ReadBufferingMatrix : public Hdf5ReadBuffering,
+                                public ::testing::WithParamInterface<BufferingSetting> {
+protected:
+    void expect_same_as_unbuffered(bool one_entry) {
+        const std::vector<std::string> want = read_all(kNoBuffering, /*one_entry=*/false);
+        const std::vector<std::string> got = read_all(GetParam().options, one_entry);
+        ASSERT_EQ(got.size(), want.size());
+        for (std::size_t j = 0; j < got.size(); ++j) {
+            EXPECT_EQ(got[j], want[j]) << ragged_reads()[j].name << " with " << GetParam().name;
+        }
+    }
+};
+
+TEST_P(Hdf5ReadBufferingMatrix, FreshEntriesMatchUnbufferedReads) {
+    expect_same_as_unbuffered(/*one_entry=*/false);
+}
+
+// The "_SHAPE" datasets are cached per read operation and dropped at its end
+// (HDF5Reader::close_datasets), so mixed reads on one entry must not leak state.
+TEST_P(Hdf5ReadBufferingMatrix, OneEntryMatchesUnbufferedReads) {
+    expect_same_as_unbuffered(/*one_entry=*/true);
+}
+
+INSTANTIATE_TEST_SUITE_P(Buffering, Hdf5ReadBufferingMatrix, ::testing::ValuesIn(kBufferingSettings),
+                         [](const ::testing::TestParamInfo<BufferingSetting>& info) {
+                             return std::string(info.param.name);
+                         });
 
 }  // namespace
