@@ -556,7 +556,7 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 // ---------------------------------------------------------------------------
-// HDF5 time-range reads — KNOWN DEFECTS (decision D2).
+// HDF5 time-range reads — KNOWN DEFECTS.
 // ---------------------------------------------------------------------------
 // Three defects, all present in develop. The pair DISABLED_ + tripwire is
 // used where today's behavior is stable; where it is undefined behavior
