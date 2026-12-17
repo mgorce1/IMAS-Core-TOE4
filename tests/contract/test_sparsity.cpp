@@ -6,11 +6,12 @@
 // (al_contract::kCoarseMask) makes both kinds of gap in the same data set: the
 // leaf left unwritten, and the leaf written as the sentinel or with a zero
 // extent, which Lowlevel::data_has_non_zero_shape drops before any backend sees
-// it. Every written element reads back with its own values at its own time.
+// it. Every written element reads back with its own values at its own time,
+// and no slice read returns a value written at another time.
 //
-// GLOBAL_OP runs on HDF5, Memory and ASCII. Flexbuffers reads nothing back.
-// What the library gets wrong is pinned as known defects next to the test it
-// would break.
+// GLOBAL_OP runs on HDF5, Memory and ASCII; SLICE_OP on HDF5 and Memory, the
+// backends that slice. Flexbuffers reads nothing back. What the library gets
+// wrong is pinned as known defects next to the test it would break.
 
 #include "al_contract.h"
 
@@ -20,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <complex>
+#include <sstream>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -62,6 +64,7 @@ const BackendCase kMemory{MEMORY_BACKEND, "Memory", /*on_disk=*/false};
 const BackendCase kAscii{ASCII_BACKEND, "ASCII", /*on_disk=*/true};
 
 const BackendCase kAosBackends[]   = {kHdf5, kMemory, kAscii};
+const BackendCase kSliceBackends[] = {kHdf5, kMemory};
 
 double element_time(int e) { return 1.0 + e; }
 
@@ -347,6 +350,166 @@ TEST(CoarseAosKnownDefects, Hdf5ComplexScalarGapCurrentlyReadsZero) {
            "CoarseAosKnownDefects.DISABLED_Hdf5ComplexScalarGapReadsAsSentinel and drop the "
            "HDF5 COMPLEX exclusions in this file (HDF5DataSetHandler::create set no COMPLEX "
            "fill value)";
+}
+
+// ===========================================================================
+// The same AoS read back through SLICE_OP, on an entry no GLOBAL read has
+// touched.
+// ===========================================================================
+class CoarseAosSlice : public CoarseAos {};
+
+std::string slice_where(int interp, double time) {
+    const char* mode = interp == CLOSEST_INTERP    ? "CLOSEST"
+                       : interp == PREVIOUS_INTERP ? "PREVIOUS"
+                                                   : "LINEAR";
+    std::ostringstream os;
+    os << mode << " t=" << time;
+    return os.str();
+}
+
+TEST_P(CoarseAosSlice, ClosestAndPreviousReadTheElementOrItsGap) {
+    const bool hdf5 = GetParam().id == HDF5_BACKEND;
+    const struct {
+        double time;
+        int    interp;
+        int    want;
+    } cases[] = {{1.4, CLOSEST_INTERP, 0},  {1.6, CLOSEST_INTERP, 1},  {2.4, CLOSEST_INTERP, 1},
+                 {2.6, CLOSEST_INTERP, 2},  {3.6, CLOSEST_INTERP, 3},  {1.9, PREVIOUS_INTERP, 0},
+                 {2.0, PREVIOUS_INTERP, 1}, {2.9, PREVIOUS_INTERP, 1}, {3.0, PREVIOUS_INTERP, 2},
+                 {4.0, PREVIOUS_INTERP, 3}};
+    for (const auto& c : cases) {
+        const std::string where = slice_where(c.interp, c.time);
+        read_slice(pctx_, c.time, c.interp, [&](int aos) {
+            expect_element_time(aos, element_time(c.want), where);
+            expect_leaves(aos, c.want, where, /*check_complex_scalar_gap=*/!hdf5);
+        });
+    }
+}
+
+// CHAR is left out of the LINEAR tests: a LINEAR slice compares the two
+// strings rather than interpolating them (DataInterpolation::interpolate).
+
+// Every interval touches a gap, so between two elements, and at the time of a
+// gap, LINEAR has nothing to interpolate: it reads the gap.
+TEST_P(CoarseAosSlice, LinearBesideAGapReadsTheGap) {
+    const bool hdf5 = GetParam().id == HDF5_BACKEND;
+    for (double t : {1.5, 2.0, 2.5, 3.5, 4.0}) {
+        const std::string where = slice_where(LINEAR_INTERP, t);
+        read_slice(pctx_, t, LINEAR_INTERP, [&](int aos) {
+            expect_element_time(aos, t, where);
+            // HDF5 scalars: CoarseSliceKnownDefects (INTEGER, DOUBLE) and
+            // SliceKnownDefects (no COMPLEX interpolation).
+            if (!hdf5) {
+                expect_gap<int>(aos, "i0", 0, where);
+                expect_gap<double>(aos, "d0", 0, where);
+                expect_gap<cplx>(aos, "c0", 0, where);
+            }
+            expect_gap<double>(aos, "d2", 2, where);
+            expect_gap<cplx>(aos, "c1", 1, where);
+        });
+    }
+}
+
+// At the time of a written element, LINEAR reads that element. Known defect on
+// both backends, each its own way: see CoarseSliceKnownDefects below.
+TEST_P(CoarseAosSlice, DISABLED_LinearAtAStoredTimeReadsTheElement) {
+    const bool hdf5 = GetParam().id == HDF5_BACKEND;
+    for (int e = 0; e < kElements; ++e) {
+        if (coarse_slot(e) != Coarse::Written) continue;
+        const std::string where = slice_where(LINEAR_INTERP, element_time(e));
+        read_slice(pctx_, element_time(e), LINEAR_INTERP, [&](int aos) {
+            expect_element_time(aos, element_time(e), where);
+            expect_leaf<int>(aos, "i0", {}, e, where);
+            expect_leaf<double>(aos, "d0", {}, e, where);
+            // HDF5 COMPLEX: SliceKnownDefects (no COMPLEX interpolation).
+            if (!hdf5) expect_leaf<cplx>(aos, "c0", {}, e, where);
+            expect_leaf<double>(aos, "d2", kD2Shape, e, where);
+            expect_leaf<cplx>(aos, "c1", {2}, e, where);
+        });
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, CoarseAosSlice, ::testing::ValuesIn(kSliceBackends),
+    [](const ::testing::TestParamInfo<BackendCase>& info) {
+        return std::string(info.param.name);
+    });
+
+// ---------------------------------------------------------------------------
+// LINEAR slice at the time of a written element — KNOWN DEFECT (HDF5, Memory).
+// ---------------------------------------------------------------------------
+// HDF5: DataInterpolation::getSlicesTimesIndices brackets t = t_i with
+// (i-1, i), or (0, 1) at the first time, and HDF5Reader::checkSlicesShapes
+// refuses an array whose shape is missing at either index, whatever the
+// interpolation factor: elements 0 and 2 lose their arrays. Their scalars are
+// interpolated against the gap's fill value with a factor of 0 or 1, which at
+// t=3 cancels a DOUBLE to 0.0; the tripwire never compares that value. A fix
+// limited to checkSlicesShapes brings the arrays back but not that DOUBLE: the
+// DISABLED_ test also needs the bracketing to keep the stored element alone.
+TEST(CoarseSliceKnownDefects, Hdf5LinearAtAStoredTimeCurrentlyDropsItsArrays) {
+    SCOPED_TRACE("HDF5 now keeps the arrays of the element stored at the LINEAR time — enable "
+                 "Backends/CoarseAosSlice.DISABLED_LinearAtAStoredTimeReadsTheElement/HDF5, "
+                 "whose DOUBLE at t=3 also needs DataInterpolation::getSlicesTimesIndices to "
+                 "bracket a stored time with that element alone "
+                 "(HDF5Reader::checkSlicesShapes checked both bracketing elements)");
+    CoarseEntry entry(kHdf5);
+    for (int e : {0, 2}) {
+        const std::string where = slice_where(LINEAR_INTERP, element_time(e));
+        read_slice(entry.pctx, element_time(e), LINEAR_INTERP, [&](int aos) {
+            expect_gap<double>(aos, "d2", 2, where);
+            expect_gap<cplx>(aos, "c1", 1, where);
+        });
+    }
+}
+
+// Memory: MemoryBackend::getSliceIdxs brackets t = t_i with (i, i+1) unless t_i
+// is the first or the last time, and ALStruct::linearInterpol keeps a leaf only
+// when both elements hold it: element 2, followed by a gap, reads as a gap at
+// t=3. Element 0 reads right at t=1, the first time, which getSliceIdxs keeps
+// alone. The sentinels come from the core, not from a fill value.
+TEST(CoarseSliceKnownDefects, MemoryLinearAtAStoredTimeCurrentlyReadsTheGap) {
+    SCOPED_TRACE("Memory now reads the element stored at the LINEAR time — enable "
+                 "Backends/CoarseAosSlice.DISABLED_LinearAtAStoredTimeReadsTheElement/Memory "
+                 "(ALStruct::linearInterpol dropped a leaf missing from the next element)");
+    CoarseEntry entry(kMemory);
+    read_slice(entry.pctx, element_time(0), LINEAR_INTERP, [&](int aos) {
+        const std::string first = slice_where(LINEAR_INTERP, element_time(0));
+        expect_leaf<int>(aos, "i0", {}, 0, first);
+        expect_leaf<double>(aos, "d0", {}, 0, first);
+        expect_leaf<cplx>(aos, "c0", {}, 0, first);
+        expect_leaf<double>(aos, "d2", kD2Shape, 0, first);
+        expect_leaf<cplx>(aos, "c1", {2}, 0, first);
+    });
+    const std::string where = slice_where(LINEAR_INTERP, element_time(2));
+    read_slice(entry.pctx, element_time(2), LINEAR_INTERP, [&](int aos) {
+        expect_gap<int>(aos, "i0", 0, where);
+        expect_gap<double>(aos, "d0", 0, where);
+        expect_gap<cplx>(aos, "c0", 0, where);
+        expect_gap<double>(aos, "d2", 2, where);
+        expect_gap<cplx>(aos, "c1", 1, where);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// HDF5 LINEAR scalar beside a gap — KNOWN DEFECT, no tripwire.
+// ---------------------------------------------------------------------------
+// For a scalar, HDF5Reader::checkSlicesShapes only checks that the lower
+// element can be read, so midway between a written element and a gap LINEAR
+// interpolates the written value with the gap's fill value (-4.5e40 for a
+// DOUBLE). At the gap's own time (t=2, t=4) the factor of 1 gives the sentinel
+// back, by arithmetic rather than by design, so those times are checked too.
+// An interpolated fill value is all there is to pin, so this has no tripwire.
+// The same cause mixes a scalar of a nested AoS with the fill value when its
+// element is missing at one of the two times.
+TEST(CoarseSliceKnownDefects, DISABLED_Hdf5LinearScalarBesideAGapReadsAsSentinel) {
+    CoarseEntry entry(kHdf5);
+    for (double t : {1.5, 2.0, 2.5, 3.5, 4.0}) {
+        const std::string where = slice_where(LINEAR_INTERP, t);
+        read_slice(entry.pctx, t, LINEAR_INTERP, [&](int aos) {
+            expect_gap<int>(aos, "i0", 0, where);
+            expect_gap<double>(aos, "d0", 0, where);
+        });
+    }
 }
 
 }  // namespace
