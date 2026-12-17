@@ -1,5 +1,5 @@
 // Sparsity contract tests: coarse data sets, where a leaf is missing from some
-// elements of a dynamic AoS.
+// elements of a dynamic AoS or from some of the written slices.
 //
 // A missing leaf reads back as absent: status 0, the sentinel for a scalar,
 // zero elements for an array (Lowlevel::setDefaultValue). The coarse mask
@@ -625,5 +625,222 @@ TEST(CoarsePutSliceKnownDefects, Hdf5SkippedLeafCurrentlyShiftsLaterElements) {
         if (e == 2) expect_gap<double>(aos, "d2", 2, where);
     });
 }
+
+// ===========================================================================
+// A time-dependent leaf on the IDS timebase skipped by some put_slices.
+// ===========================================================================
+// Sample 0 through a GLOBAL put, then one sample per put_slice. kSignal is
+// written in every slice; kCoarseSignal holds what slot(k) gives, and
+// coarse_codes gets the status of each of its writes (0 when not written).
+constexpr const char* kSignal       = "sig";
+constexpr const char* kCoarseSignal = "sig2";
+
+double signal_value(int k) { return 10.0 * (k + 1); }
+double coarse_signal_value(int k) { return 100.0 * (k + 1); }
+
+void put_signals(int pctx, Coarse (*slot)(std::size_t), std::vector<int>* coarse_codes) {
+    for (int k = 0; k < kElements; ++k) {
+        int op = -1;
+        if (k == 0) {
+            AL_ASSERT_OK(al_begin_global_action(pctx, kIds, "", WRITE_OP, &op));
+            int ht = 1;
+            AL_EXPECT_OK(al_write_data(op, kHomogTime, "", &ht, INTEGER_DATA, 0, nullptr));
+        } else {
+            AL_ASSERT_OK(al_begin_slice_action(pctx, kIds, WRITE_OP, UNDEFINED_TIME,
+                                               UNDEFINED_INTERP, &op));
+        }
+        double t       = element_time(k);
+        double v       = signal_value(k);
+        double c       = coarse_signal_value(k);
+        int    one[1]  = {1};
+        int    none[1] = {0};
+        AL_EXPECT_OK(al_write_data(op, kTimebase, kTimebase, &t, DOUBLE_DATA, 1, one));
+        AL_EXPECT_OK(al_write_data(op, kSignal, kTimebase, &v, DOUBLE_DATA, 1, one));
+        int code = 0;
+        if (slot(k) == Coarse::Written) {
+            code = al_write_data(op, kCoarseSignal, kTimebase, &c, DOUBLE_DATA, 1, one).code;
+        } else if (slot(k) == Coarse::Sentinel) {
+            code = al_write_data(op, kCoarseSignal, kTimebase, &c, DOUBLE_DATA, 1, none).code;
+        }
+        coarse_codes->push_back(code);
+        AL_ASSERT_OK(al_end_action(op));
+    }
+}
+
+// A whole time-dependent leaf through GLOBAL_OP. The size arrays start zeroed:
+// Memory adds the caller's array to a leaf's extent when a GLOBAL read first
+// meets a leaf written only by put_slices (ALData::prependData).
+std::vector<double> read_global_signal(int pctx, const char* field) {
+    int op = -1;
+    AL_EXPECT_OK(al_begin_global_action(pctx, kIds, "", READ_OP, &op));
+    void* buf = nullptr;
+    int   size[MAXDIM] = {0};
+    AL_EXPECT_OK(al_read_data(op, field, kTimebase, &buf, DOUBLE_DATA, 1, size)) << field;
+    std::vector<double> out;
+    if (buf != nullptr && size[0] > 0) {
+        out.assign(static_cast<double*>(buf), static_cast<double*>(buf) + size[0]);
+    }
+    free(buf);
+    AL_EXPECT_OK(al_end_action(op));
+    return out;
+}
+
+// One CLOSEST slice of a time-dependent leaf: its status, values in *out.
+al_status_t read_signal_slice(int pctx, const char* field, double time, std::vector<double>* out) {
+    int op = -1;
+    AL_EXPECT_OK(al_begin_slice_action(pctx, kIds, READ_OP, time, CLOSEST_INTERP, &op));
+    void*       buf = nullptr;
+    int         size[MAXDIM] = {0};
+    al_status_t s = al_read_data(op, field, kTimebase, &buf, DOUBLE_DATA, 1, size);
+    if (s.code == 0 && buf != nullptr && size[0] > 0) {
+        out->assign(static_cast<double*>(buf), static_cast<double*>(buf) + size[0]);
+    }
+    free(buf);
+    AL_EXPECT_OK(al_end_action(op));
+    return s;
+}
+
+// The restricted time coherence: one time per slice, every written value read
+// back at its time, and at a skipped time no value written at another time.
+void expect_signals_at_their_times(int pctx, Coarse (*slot)(std::size_t)) {
+    EXPECT_EQ(read_global_signal(pctx, kTimebase), stored_times()) << "GLOBAL time vector";
+    for (int k = 0; k < kElements; ++k) {
+        const std::string where = slice_where(CLOSEST_INTERP, element_time(k));
+        std::vector<double> v;
+        AL_EXPECT_OK(read_signal_slice(pctx, kSignal, element_time(k), &v)) << where;
+        EXPECT_EQ(v, std::vector<double>{signal_value(k)}) << where << " " << kSignal;
+        std::vector<double> c;
+        AL_EXPECT_OK(read_signal_slice(pctx, kCoarseSignal, element_time(k), &c)) << where;
+        if (slot(k) == Coarse::Written) {
+            EXPECT_EQ(c, std::vector<double>{coarse_signal_value(k)})
+                << where << " " << kCoarseSignal;
+        } else {
+            EXPECT_TRUE(c.empty() || c == std::vector<double>{al_contract::kEmptyDouble})
+                << where << " " << kCoarseSignal << " gap reads " << ::testing::PrintToString(c);
+        }
+    }
+}
+
+class CoarsePutSliceSignal : public ::testing::TestWithParam<BackendCase> {
+protected:
+    al_contract::TempBase base_;
+    int                   pctx_ = -1;
+
+    void SetUp() override {
+        pctx_ = open_entry(GetParam(), base_, kPulse);
+        ASSERT_GE(pctx_, 0);
+        std::vector<int> codes;
+        ASSERT_NO_FATAL_FAILURE(put_signals(pctx_, coarse_slot, &codes));
+        EXPECT_EQ(codes, std::vector<int>(kElements, 0)) << kCoarseSignal << " write statuses";
+    }
+    void TearDown() override {
+        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// A put_slice that skips a time-dependent leaf — KNOWN DEFECT (HDF5, Memory).
+// ---------------------------------------------------------------------------
+// Neither backend keeps a slot for the skipped slice: the leaf stays shorter
+// than its timebase and the next written value lands at the skipped index.
+// HDF5DataSetHandler::setTimeAxisOffset starts each put_slice at the end of
+// the leaf's own dataset; MemoryBackend::writeData appends the slice to the
+// leaf's own samples (ALData::addSlice). A slice read at the skipped time
+// then returns the value written at the next time. Past the stored samples,
+// HDF5Reader::read_ND_Data fails with BACKEND_ERR, while ALData::readSlice
+// returns the last sample.
+TEST_P(CoarsePutSliceSignal, DISABLED_EachWrittenValueReadsBackAtItsTime) {
+    expect_signals_at_their_times(pctx_, coarse_slot);
+}
+
+TEST_P(CoarsePutSliceSignal, SkippedSliceCurrentlyShiftsLaterValues) {
+    SCOPED_TRACE("each put_slice value now reads back at its time — enable "
+                 "Backends/CoarsePutSliceSignal.DISABLED_EachWrittenValueReadsBackAtItsTime");
+    EXPECT_EQ(read_global_signal(pctx_, kCoarseSignal),
+              (std::vector<double>{coarse_signal_value(0), coarse_signal_value(2)}))
+        << "one sample per written slice, none for the skipped ones";
+    std::vector<double> skipped;
+    AL_EXPECT_OK(read_signal_slice(pctx_, kCoarseSignal, element_time(1), &skipped));
+    EXPECT_EQ(skipped, std::vector<double>{coarse_signal_value(2)})
+        << "the skipped time reads the next written value";
+    std::vector<double> last;
+    const al_status_t   s = read_signal_slice(pctx_, kCoarseSignal, element_time(3), &last);
+    if (GetParam().id == HDF5_BACKEND) {
+        EXPECT_EQ(s.code, BACKEND_ERR) << "a slice past the stored samples";
+    } else {
+        AL_EXPECT_OK(s);
+        EXPECT_EQ(last, std::vector<double>{coarse_signal_value(2)}) << "the last stored sample";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, CoarsePutSliceSignal, ::testing::ValuesIn(kSliceBackends),
+    [](const ::testing::TestParamInfo<BackendCase>& info) {
+        return std::string(info.param.name);
+    });
+
+// ---------------------------------------------------------------------------
+// A leaf first written by a put_slice — KNOWN DEFECT (HDF5, Memory).
+// ---------------------------------------------------------------------------
+// The leaf is missing from the put and written by every put_slice; neither
+// backend keeps a slot for the put's time. HDF5: the first put_slice creates
+// the dataset, HDF5DataSetHandler::create leaves slices_extension at 0 (only
+// HDF5DataSetHandler::open sets it), so
+// HDF5DataSetHandler::extendDataSpaceForTimeSlices does not extend the new
+// dataset while HDF5DataSetHandler::setTimeAxisOffset writes past its end: that
+// write fails with BACKEND_ERR and its value is lost, the next ones land one
+// slot early. Memory: MemoryBackend::writeData stores every value from the
+// first slot on (ALData::addSlice), so each one reads back at the time before
+// its own. Either way the leaf is one sample short of the timebase.
+Coarse missing_from_put(std::size_t k) { return k == 0 ? Coarse::Skipped : Coarse::Written; }
+
+class CoarseLeafMissingFromPut : public ::testing::TestWithParam<BackendCase> {
+protected:
+    al_contract::TempBase base_;
+    int                   pctx_ = -1;
+    std::vector<int>      codes_;  // kCoarseSignal write statuses
+
+    void SetUp() override {
+        pctx_ = open_entry(GetParam(), base_, kPulse);
+        ASSERT_GE(pctx_, 0);
+        ASSERT_NO_FATAL_FAILURE(put_signals(pctx_, missing_from_put, &codes_));
+    }
+    void TearDown() override {
+        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+    }
+};
+
+TEST_P(CoarseLeafMissingFromPut, DISABLED_EachPutSliceValueReadsBackAtItsTime) {
+    EXPECT_EQ(codes_, std::vector<int>(kElements, 0)) << kCoarseSignal << " write statuses";
+    expect_signals_at_their_times(pctx_, missing_from_put);
+}
+
+TEST_P(CoarseLeafMissingFromPut, CurrentlyStoresOneSampleShort) {
+    SCOPED_TRACE("a leaf first written by a put_slice now keeps each value at its time — enable "
+                 "Backends/CoarseLeafMissingFromPut.DISABLED_EachPutSliceValueReadsBackAtItsTime");
+    const std::vector<double> stored = read_global_signal(pctx_, kCoarseSignal);
+    ASSERT_EQ(stored.size(), 3u) << "one sample short of the timebase";
+    if (GetParam().id == HDF5_BACKEND) {
+        EXPECT_EQ(codes_, (std::vector<int>{0, BACKEND_ERR, 0, 0}))
+            << kCoarseSignal << " write statuses";
+        // Slot 0 holds HDF5's fill value: not compared.
+        EXPECT_EQ(stored[1], coarse_signal_value(2));
+        EXPECT_EQ(stored[2], coarse_signal_value(3));
+    } else {
+        EXPECT_EQ(codes_, std::vector<int>(kElements, 0)) << kCoarseSignal << " write statuses";
+        EXPECT_EQ(stored, (std::vector<double>{coarse_signal_value(1), coarse_signal_value(2),
+                                               coarse_signal_value(3)}));
+        std::vector<double> first;
+        AL_EXPECT_OK(read_signal_slice(pctx_, kCoarseSignal, element_time(0), &first));
+        EXPECT_EQ(first, std::vector<double>{coarse_signal_value(1)})
+            << "the put's time reads the first put_slice's value";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, CoarseLeafMissingFromPut, ::testing::ValuesIn(kSliceBackends),
+    [](const ::testing::TestParamInfo<BackendCase>& info) {
+        return std::string(info.param.name);
+    });
 
 }  // namespace
