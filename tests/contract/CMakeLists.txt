@@ -73,6 +73,7 @@ add_executable(contract_tests
   real_dd_path_catalog.cpp
   test_real_dd_path_catalog.cpp
   test_structured_data.cpp
+  test_sparsity.cpp
   test_pulse_lifecycle.cpp
   test_mdsplus.cpp
   test_mdsplus_real_paths.cpp

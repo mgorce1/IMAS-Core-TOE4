@@ -54,8 +54,9 @@ carry a `/<Backend>` (or `/<Backend>_<Type>_r<rank>`) suffix per instance.
 
 The suite covers the **data-path, introspection, structured-data surface,
 plugin-management surface, and Plugin-author audience** end to end and pins
-the defects found along the way (twenty xfails, each with a paired
-current-behavior tripwire). The last rows to close were:
+the defects found along the way (twenty-six xfails with a paired
+current-behavior tripwire and three without one, see the xfail
+bookkeeping). The last rows to close were:
 
 - **Ownership**: `al_context_info`, `al_get_occurrences`'s
   `*occurrences_list`, and `al_list_filled_paths`'s list+strings are pinned
@@ -128,6 +129,8 @@ genuine defect (expected-fail).
 | ↳ CHAR > 2-D refused (documented "not implemented") on HDF5·ASCII | `al_lowlevel.h` | — | ✓ | `…/{HDF5,ASCII}_CHAR_r{3..7}` (paired-negative) | covered |
 | ↳ CHAR scalar (dim 0) must round-trip — **HDF5 crashes** | HDF5 backend (`src/hdf5/`) | — | ✓ | `RoundTripKnownDefects.DISABLED_Hdf5CharScalarRoundTrips` + tripwire `RoundTripKnownDefectsDeath.Hdf5CharScalarCurrentlyCrashes` | **xfail** |
 | ↳ numeric at MAXDIM (rank 7) must round-trip — **ASCII corrupts (DOUBLE/COMPLEX) / aborts (INTEGER)** | `ascii_backend.cpp` | — | ✓ | `RoundTripKnownDefects.DISABLED_Ascii{Integer,Double,Complex}MaxdimRoundTrips` + tripwires `RoundTripKnownDefectsDeath.AsciiIntegerMaxdimCurrentlyAborts`, `RoundTripKnownDefectsDeath.Ascii{Double,Complex}MaxdimCurrentlyCorrupts` (death-test children: corruption *or* crash keeps them green — the overrun's manifestation is machine-dependent) | **xfail** |
+| Sparsity: a leaf missing from some elements of a dynamic AoS reads back as absent (status 0, the sentinel for a scalar, no element for an array) while every written element keeps its own values and time, for both kinds of gap in one data set: the leaf left unwritten, as IMAS-Python does, and the leaf written as the sentinel or with a zero extent, which `Lowlevel::data_has_non_zero_shape` drops before any backend sees it | `Lowlevel::setDefaultValue`, `Lowlevel::data_has_non_zero_shape` | ✓ (Memory) | ✓ (HDF5, ASCII) | Coarse variant of the generator: `al_contract::kCoarseMask` and `coarse_slot`, whose gaps `static_assert`s pin. A dynamic AoS of four elements (written, unwritten gap, written, sentinel gap) holding INTEGER, DOUBLE and COMPLEX scalars, DOUBLE 2-D, COMPLEX 1-D and CHAR 1-D leaves, written and read through GLOBAL_OP: `Backends/CoarseAos.GlobalReadsGapsAsAbsent/{HDF5,Memory,ASCII}` (the fixture reads a leaf right before the AoS for ASCII, see the `AosKnownDefects` row; the HDF5 COMPLEX scalar gap is left to the xfail row below). Flexbuffers reads nothing back; MDSplus and UDA are not tested | covered |
+| ↳ HDF5: a COMPLEX scalar missing from an AoS element reads back as (0,0), status 0, instead of `EMPTY_COMPLEX`, through GLOBAL_OP and SLICE_OP alike: `HDF5DataSetHandler::create` sets a fill value only on INTEGER and DOUBLE datasets | `HDF5DataSetHandler::create` | — | ✓ | `CoarseAosKnownDefects.DISABLED_Hdf5ComplexScalarGapReadsAsSentinel` + tripwire `CoarseAosKnownDefects.Hdf5ComplexScalarGapCurrentlyReadsZero` (both gap forms, through GLOBAL_OP and a CLOSEST slice at their time; the HDF5 COMPLEX exclusions elsewhere in the file go with this pair); Memory and ASCII give the sentinel | **xfail** |
 | `al_delete_data` at signal / structure / DATAOBJECT-root granularity | `al_lowlevel.h` | ✓ (Memory) | ✓ (HDF5) | Support is disjoint per backend, none implement all three (see xfail rows below): `Backends/DeleteMatrix.{LeafDeleteRemovesJustTheLeaf,StructureDeleteRemovesWholeSubtree}/Memory` (leaf + structure genuinely work only on Memory), `…/RootDeleteRemovesWholeOccurrence/HDF5` (root genuinely works only on HDF5, which ignores `path` and always removes the whole occurrence). MDSplus: not joined to this fixture — terminal gap, see Part 4. UDA: remote delete is cleanly refused (the reference plugin has no `deleteData` handler); remote write over the same path falsely reports success instead of the same refusal — xfail, see Part 5 | covered |
 | ↳ HDF5 ignores `path` for leaf/structure delete — **any delete call removes the whole occurrence**, not just the named field | `HDF5Writer::deleteData` | — | ✓ | One tripwire covers both defective granularities, since there is no leaf-vs-structure branch to differ (`HDF5Writer::deleteData` never receives a path at all): `DeleteKnownDefects.DISABLED_Hdf5LeafDeleteLeavesSiblingIntact` + tripwire `DeleteKnownDefects.Hdf5LeafDeleteCurrentlyWipesWholeOccurrence`; matrix cells skip via `Backends/DeleteMatrix.{Leaf,Structure}*/HDF5` | **xfail** |
 | ↳ Memory has no code path for DATAOBJECT-root delete — **a root-granularity delete is silently a no-op** | `MemoryBackend::deleteData` | ✓ | — | `DeleteKnownDefects.DISABLED_MemoryRootDeleteClearsWholeIds` + tripwire `DeleteKnownDefects.MemoryRootDeleteCurrentlyDoesNothing`; matrix cell skips via `Backends/DeleteMatrix.RootDeleteRemovesWholeOccurrence/Memory` | **xfail** |
@@ -251,7 +254,7 @@ The plugin-author side of the plugin interface, one row per feature.
 ## xfail bookkeeping — paired tripwires
 
 The discipline is "correct-contract `DISABLED_` test **plus** a paired
-current-behavior tripwire, so the xfail can't rot." The twenty-five rows
+current-behavior tripwire, so the xfail can't rot." The twenty-six rows
 below satisfy it — a fix to any underlying defect turns its tripwire red,
 forcing whoever fixed it to enable the paired `DISABLED_` correct-contract
 test. Three HDF5 time-range defects have no tripwire, because today's
@@ -284,6 +287,7 @@ stable to pin: `Hdf5TimeRangeBounds.DISABLED_WindowBeforeFirstTimeIsEmpty`
 | HDF5 LINEAR resampling of COMPLEX fails | `TimeRangeKnownDefects.DISABLED_ComplexLinearResamplingInterpolates` | `TimeRangeKnownDefects.ComplexLinearResamplingCurrentlyFails` |
 | HDF5 window after the first stored time returns the wrong nested AoS sizes | `RaggedAosTimeRangeKnownDefects.DISABLED_WindowAfterFirstTimeKeepsNestedAosSizes` | `RaggedAosTimeRangeKnownDefects.WindowAfterFirstTimeCurrentlyShiftsNestedAosSizes` |
 | HDF5 LINEAR resampling ignores a length mismatch between AoS elements | `RaggedAosTimeRangeKnownDefects.DISABLED_LinearResamplingAcrossDifferentLengthsReturnsNoData` | `RaggedAosTimeRangeKnownDefects.LinearResamplingAcrossDifferentLengthsCurrentlyReturnsData` |
+| HDF5 COMPLEX scalar gap in an AoS element reads (0,0) | `CoarseAosKnownDefects.DISABLED_Hdf5ComplexScalarGapReadsAsSentinel` | `CoarseAosKnownDefects.Hdf5ComplexScalarGapCurrentlyReadsZero` |
 | ASCII AOS read reports size 0 when the AOS is the first read | `AosKnownDefects.DISABLED_AsciiAosReadReportsWrittenSize` | `AosKnownDefects.AsciiAosReadCurrentlyReportsZero` |
 | HDF5 leaf/structure delete wipes the whole occurrence | `DeleteKnownDefects.DISABLED_Hdf5LeafDeleteLeavesSiblingIntact` | `DeleteKnownDefects.Hdf5LeafDeleteCurrentlyWipesWholeOccurrence` |
 | Memory root delete is a no-op | `DeleteKnownDefects.DISABLED_MemoryRootDeleteClearsWholeIds` | `DeleteKnownDefects.MemoryRootDeleteCurrentlyDoesNothing` |

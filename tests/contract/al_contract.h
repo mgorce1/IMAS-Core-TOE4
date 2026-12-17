@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(_WIN32)
@@ -409,6 +410,28 @@ std::vector<T> synth_buffer(std::size_t n) {
     v.reserve(n);
     for (std::size_t i = 0; i < n; ++i) v.push_back(synth_value<T>(i));
     return v;
+}
+
+// --- coarse variant ---------------------------------------------------------
+// The buffers above make a dense data set: every leaf in every AoS element and
+// every slice. A coarse set leaves a leaf out of some of them. kCoarseMask says
+// what element or slice i holds, read cyclically so every run makes the same
+// gaps: '#' written, '.' a gap left unwritten (what IMAS-Python does), 'x' a
+// gap written as the sentinel for a scalar or with a zero extent for an array
+// (what an HLI that writes every leaf does).
+enum class Coarse { Written, Skipped, Sentinel };
+
+inline constexpr std::string_view kCoarseMask = "#.#x#";
+
+constexpr Coarse coarse_slot(std::size_t i) {
+    switch (kCoarseMask[i % kCoarseMask.size()]) {
+        case '#':
+            return Coarse::Written;
+        case '.':
+            return Coarse::Skipped;
+        default:
+            return Coarse::Sentinel;
+    }
 }
 
 }  // namespace al_contract
