@@ -786,7 +786,10 @@ protected:
         ASSERT_NO_FATAL_FAILURE(write(/*slice=*/false, 0, 2));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     void open() {
