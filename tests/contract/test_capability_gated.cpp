@@ -900,7 +900,10 @@ protected:
         AL_ASSERT_OK(al_end_action(op));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     // Time-range read of the signal and of the timebase; an empty dtime means
@@ -1523,6 +1526,7 @@ protected:
         ASSERT_EQ(al_begin_dataentry_action(uri("").c_str(), FORCE_CREATE_PULSE, &pctx).code, 0);
         write_ragged_ids(pctx, kRaggedIds, /*first=*/0);
         al_close_pulse(pctx, CLOSE_PULSE);
+        al_end_action(pctx);
     }
 
     // A "path=" URI: a legacy URI would lose the options (see
@@ -1540,10 +1544,14 @@ protected:
             dumps.push_back(read_ragged(pctx, r));
             if (!one_entry) {
                 al_close_pulse(pctx, CLOSE_PULSE);
+                al_end_action(pctx);
                 pctx = -1;
             }
         }
-        if (pctx >= 0) al_close_pulse(pctx, CLOSE_PULSE);
+        if (pctx >= 0) {
+            al_close_pulse(pctx, CLOSE_PULSE);
+            al_end_action(pctx);
+        }
         return dumps;
     }
 
@@ -1641,6 +1649,7 @@ TEST_F(Hdf5ReadBuffering, OccurrencesOnOneEntryKeepTheirOwnShapes) {
     ASSERT_EQ(al_begin_dataentry_action(uri("").c_str(), OPEN_PULSE, &pctx).code, 0);
     write_ragged_ids(pctx, second.c_str(), /*first=*/1);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 
     for (const char* options : {kNoBuffering, "", kTinyCap}) {
         SCOPED_TRACE(options);
@@ -1651,6 +1660,7 @@ TEST_F(Hdf5ReadBuffering, OccurrencesOnOneEntryKeepTheirOwnShapes) {
         EXPECT_EQ(dump_ragged_ids(op), expected_ragged_dump({2.0, 3.0, 4.0, 5.0, 6.0}, {1, 2, 3, 4, 5}));
         AL_EXPECT_OK(al_end_action(op));
         al_close_pulse(pctx, CLOSE_PULSE);
+        al_end_action(pctx);
     }
 }
 
@@ -1682,6 +1692,7 @@ TEST_F(Hdf5ReadBuffering, EmptyStringListReadsBackEmpty) {
     free(paths);
     EXPECT_EQ(filled.count("names"), 1u);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 
     for (const char* options : {kNoBuffering, "", kTinyCap}) {
         SCOPED_TRACE(options);
@@ -1694,6 +1705,7 @@ TEST_F(Hdf5ReadBuffering, EmptyStringListReadsBackEmpty) {
         free(buf);
         AL_EXPECT_OK(al_end_action(op));
         al_close_pulse(pctx, CLOSE_PULSE);
+        al_end_action(pctx);
     }
 }
 
@@ -1745,6 +1757,7 @@ protected:
         EXPECT_EQ(al_begin_dataentry_action(uri("").c_str(), OPEN_PULSE, &pctx).code, 0);
         const std::string dump = read_ragged(pctx, r);
         al_close_pulse(pctx, CLOSE_PULSE);
+        al_end_action(pctx);
         return dump;
     }
 
