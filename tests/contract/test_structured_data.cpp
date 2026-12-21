@@ -484,6 +484,7 @@ TEST_P(AosTopologyMatrix, GlobalWriteReadsBackEveryTypedLeaf) {
     if (router != 0) al_end_action(router);
     al_end_action(rop);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(
