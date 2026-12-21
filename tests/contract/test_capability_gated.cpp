@@ -204,6 +204,7 @@ TEST_P(CapabilityMatrix, TimeRangeReadPositiveOrRefused) {
             << "documented refusal is LOWLEVEL_ERR";
     }
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 // --- slice: positive on HDF5 + Memory, paired-negative (BACKEND_ERR) elsewhere -
@@ -227,6 +228,7 @@ TEST_P(CapabilityMatrix, SliceReadPositiveOrRefused) {
             << "documented refusal is BACKEND_ERR (backend beginAction throws)";
     }
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 // --- slice WRITE (append via UNDEFINED_TIME): accepted iff the backend slices --
@@ -247,6 +249,7 @@ TEST_P(CapabilityMatrix, SliceWriteBeginPositiveOrRefused) {
         EXPECT_EQ(s.code, BACKEND_ERR) << "slice write must be refused (BACKEND_ERR)";
     }
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 // --- list_filled_paths: positive on HDF5, paired-negative (BACKEND_ERR) else ---
@@ -278,6 +281,7 @@ TEST_P(CapabilityMatrix, ListFilledPathsPositiveOrRefused) {
             << "documented refusal is BACKEND_ERR (not implemented in this backend)";
     }
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -313,7 +317,10 @@ protected:
         ASSERT_TRUE(seed_signal(pctx_));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     double slice_read(double time, int interp) {
@@ -386,7 +393,10 @@ public:
         AL_EXPECT_OK(al_end_action(op));
     }
     ~SlicedSignal() {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     // The values written for time sample k (t = kT0 + k).
@@ -776,7 +786,10 @@ protected:
         ASSERT_NO_FATAL_FAILURE(write(/*slice=*/false, 0, 2));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     void open() {
@@ -972,7 +985,10 @@ protected:
         ASSERT_TRUE(seed_signal(pctx_));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     double slice_read(double time, int interp) {
@@ -1046,7 +1062,10 @@ protected:
         AL_ASSERT_OK(al_end_action(op));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     // Time-range read of the signal and of the timebase; an empty dtime means
@@ -1248,7 +1267,10 @@ protected:
         ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     // One sample appended through a WRITE slice with UNDEFINED_TIME.
@@ -1353,7 +1375,10 @@ protected:
         ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     // GLOBAL write of homogeneous_time plus, when ht == 1, the root timebase
@@ -1672,6 +1697,7 @@ protected:
         ASSERT_EQ(al_begin_dataentry_action(uri("").c_str(), FORCE_CREATE_PULSE, &pctx).code, 0);
         write_ragged_ids(pctx, kRaggedIds, /*first=*/0);
         al_close_pulse(pctx, CLOSE_PULSE);
+        al_end_action(pctx);
     }
 
     // A "path=" URI: a legacy URI would lose the options (see
@@ -1689,10 +1715,14 @@ protected:
             dumps.push_back(read_ragged(pctx, r));
             if (!one_entry) {
                 al_close_pulse(pctx, CLOSE_PULSE);
+                al_end_action(pctx);
                 pctx = -1;
             }
         }
-        if (pctx >= 0) al_close_pulse(pctx, CLOSE_PULSE);
+        if (pctx >= 0) {
+            al_close_pulse(pctx, CLOSE_PULSE);
+            al_end_action(pctx);
+        }
         return dumps;
     }
 
@@ -1790,6 +1820,7 @@ TEST_F(Hdf5ReadBuffering, OccurrencesOnOneEntryKeepTheirOwnShapes) {
     ASSERT_EQ(al_begin_dataentry_action(uri("").c_str(), OPEN_PULSE, &pctx).code, 0);
     write_ragged_ids(pctx, second.c_str(), /*first=*/1);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 
     for (const char* options : {kNoBuffering, "", kTinyCap}) {
         SCOPED_TRACE(options);
@@ -1800,6 +1831,7 @@ TEST_F(Hdf5ReadBuffering, OccurrencesOnOneEntryKeepTheirOwnShapes) {
         EXPECT_EQ(dump_ragged_ids(op), expected_ragged_dump({2.0, 3.0, 4.0, 5.0, 6.0}, {1, 2, 3, 4, 5}));
         AL_EXPECT_OK(al_end_action(op));
         al_close_pulse(pctx, CLOSE_PULSE);
+        al_end_action(pctx);
     }
 }
 
@@ -1831,6 +1863,7 @@ TEST_F(Hdf5ReadBuffering, EmptyStringListReadsBackEmpty) {
     free(paths);
     EXPECT_EQ(filled.count("names"), 1u);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 
     for (const char* options : {kNoBuffering, "", kTinyCap}) {
         SCOPED_TRACE(options);
@@ -1843,6 +1876,7 @@ TEST_F(Hdf5ReadBuffering, EmptyStringListReadsBackEmpty) {
         free(buf);
         AL_EXPECT_OK(al_end_action(op));
         al_close_pulse(pctx, CLOSE_PULSE);
+        al_end_action(pctx);
     }
 }
 
@@ -1894,6 +1928,7 @@ protected:
         EXPECT_EQ(al_begin_dataentry_action(uri("").c_str(), OPEN_PULSE, &pctx).code, 0);
         const std::string dump = read_ragged(pctx, r);
         al_close_pulse(pctx, CLOSE_PULSE);
+        al_end_action(pctx);
         return dump;
     }
 
