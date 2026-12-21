@@ -164,6 +164,7 @@ TEST_P(AosMatrix, TopLevelWriteIterateRead) {
     if (raos != 0) al_end_action(raos);
     al_end_action(op2);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 TEST_P(AosMatrix, NestedWriteIterateRead) {
@@ -239,6 +240,7 @@ TEST_P(AosMatrix, NestedWriteIterateRead) {
     if (router != 0) al_end_action(router);
     al_end_action(op2);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -286,6 +288,7 @@ int ascii_aos_read_reported_size(bool read_preceding_leaf) {
     if (raos != 0) al_end_action(raos);
     al_end_action(rop);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
     return rsize;
 }
 
@@ -485,6 +488,7 @@ TEST_P(AosTopologyMatrix, GlobalWriteReadsBackEveryTypedLeaf) {
     if (router != 0) al_end_action(router);
     al_end_action(rop);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -665,6 +669,7 @@ TEST_P(EquilibriumSeedMatrix, RoundTripHashMatches) {
            "structure and values";
 
     EXPECT_EQ(al_close_pulse(pctx, CLOSE_PULSE).code, 0);
+    al_end_action(pctx);
 }
 
 // --- structural-hash sensitivity ---------------------------------------------
@@ -807,6 +812,7 @@ TEST_P(DeleteMatrix, LeafDeleteRemovesJustTheLeaf) {
     AL_ASSERT_OK(al_end_action(rop));
 
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 TEST_P(DeleteMatrix, StructureDeleteRemovesWholeSubtree) {
@@ -844,6 +850,7 @@ TEST_P(DeleteMatrix, StructureDeleteRemovesWholeSubtree) {
     AL_ASSERT_OK(al_end_action(rop));
 
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 TEST_P(DeleteMatrix, RootDeleteRemovesWholeOccurrence) {
@@ -880,6 +887,7 @@ TEST_P(DeleteMatrix, RootDeleteRemovesWholeOccurrence) {
     }
 
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -938,6 +946,7 @@ double hdf5_leaf_delete_sibling_survives(al_contract::TempBase& base,
         if (!bb.empty()) result = bb[0];
     }
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
     return result;
 }
 
@@ -974,6 +983,7 @@ bool memory_root_delete_clears_everything(al_contract::TempBase& base,
     EXPECT_EQ(al_contract::read_data<double>(rop, "leaf_b", 0, &shape, &bb).code, 0);
     EXPECT_EQ(al_end_action(rop).code, 0);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
     return !a.empty() && !bb.empty() && a[0] == al_contract::kEmptyDouble &&
            bb[0] == al_contract::kEmptyDouble;
 }
@@ -1016,6 +1026,7 @@ bool delete_is_a_noop(const BackendCase& b, al_contract::TempBase& base,
     EXPECT_EQ(al_contract::read_data<double>(rop, "leaf_a", 0, &shape, &a).code, 0);
     EXPECT_EQ(al_end_action(rop).code, 0);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
     return !a.empty() && a[0] == 11.0;  // still there => delete did nothing
 }
 
@@ -1080,6 +1091,7 @@ TEST(Occurrences, Hdf5ListsWrittenOccurrences) {
     free(occ);  // malloc'd (HDF5Reader::get_occurrences) -> free() is correct.
 
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 TEST(Occurrences, AsciiListsWrittenOccurrences) {
@@ -1106,6 +1118,7 @@ TEST(Occurrences, AsciiListsWrittenOccurrences) {
     free(occ);  // malloc'd (AsciiBackend::get_occurrences) -> free() is correct.
 
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 TEST(Occurrences, MemoryRefuses) {
@@ -1120,6 +1133,7 @@ TEST(Occurrences, MemoryRefuses) {
     EXPECT_NE(al_get_occurrences(pctx, "magnetics", &occ, &n).code, 0)
         << "get_occurrences is not implemented in MemoryBackend";
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 TEST(Occurrences, FlexbuffersRefuses) {
@@ -1135,6 +1149,7 @@ TEST(Occurrences, FlexbuffersRefuses) {
     EXPECT_NE(al_get_occurrences(pctx, "magnetics", &occ, &n).code, 0)
         << "get_occurrences is not implemented in the Serialize (Flexbuffers) backend";
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 #ifdef AL_CONTRACT_HAVE_MDSPLUS
@@ -1172,6 +1187,7 @@ TEST(Occurrences, MdsplusListsWrittenOccurrences) {
     free(occ);  // malloc'd (MDSplusBackend::get_occurrences) -> free() is correct.
 
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 #endif  // AL_CONTRACT_HAVE_MDSPLUS
 

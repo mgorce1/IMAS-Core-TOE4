@@ -201,6 +201,7 @@ TEST_P(CapabilityMatrix, TimeRangeReadPositiveOrRefused) {
             << "documented refusal is LOWLEVEL_ERR";
     }
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 // --- slice: positive on HDF5 + Memory, paired-negative (BACKEND_ERR) elsewhere -
@@ -224,6 +225,7 @@ TEST_P(CapabilityMatrix, SliceReadPositiveOrRefused) {
             << "documented refusal is BACKEND_ERR (backend beginAction throws)";
     }
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 // --- slice WRITE (append via UNDEFINED_TIME): accepted iff the backend slices --
@@ -244,6 +246,7 @@ TEST_P(CapabilityMatrix, SliceWriteBeginPositiveOrRefused) {
         EXPECT_EQ(s.code, BACKEND_ERR) << "slice write must be refused (BACKEND_ERR)";
     }
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 // --- list_filled_paths: positive on HDF5, paired-negative (BACKEND_ERR) else ---
@@ -275,6 +278,7 @@ TEST_P(CapabilityMatrix, ListFilledPathsPositiveOrRefused) {
             << "documented refusal is BACKEND_ERR (not implemented in this backend)";
     }
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -626,7 +630,10 @@ protected:
         ASSERT_TRUE(seed_signal(pctx_));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     double slice_read(double time, int interp) {
@@ -705,7 +712,10 @@ protected:
         ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     // One sample (t -> v) through a GLOBAL write (homogeneous time).
