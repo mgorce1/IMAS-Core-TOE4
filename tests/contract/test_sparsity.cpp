@@ -303,7 +303,10 @@ struct CoarseEntry {
         for (int e = 0; e < kElements; ++e) put_coarse_element(pctx, e);
     }
     ~CoarseEntry() {
-        if (pctx >= 0) al_close_pulse(pctx, CLOSE_PULSE);
+        if (pctx >= 0) {
+            al_close_pulse(pctx, CLOSE_PULSE);
+            al_end_action(pctx);
+        }
     }
     CoarseEntry(const CoarseEntry&)            = delete;
     CoarseEntry& operator=(const CoarseEntry&) = delete;
@@ -323,7 +326,10 @@ protected:
         ASSERT_NO_FATAL_FAILURE(write_coarse_aos(pctx_));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 };
 
@@ -580,7 +586,10 @@ protected:
         for (int e = 0; e < kElements; ++e) ASSERT_NO_FATAL_FAILURE(put_coarse_element(pctx_, e));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 };
 
@@ -734,7 +743,10 @@ protected:
         EXPECT_EQ(codes, std::vector<int>(kElements, 0)) << kCoarseSignal << " write statuses";
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 };
 
@@ -806,7 +818,10 @@ protected:
         ASSERT_NO_FATAL_FAILURE(put_signals(pctx_, missing_from_put, &codes_));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 };
 
