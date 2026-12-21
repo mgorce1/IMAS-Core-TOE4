@@ -591,6 +591,7 @@ TEST_P(RealDynamicInStaticAos, CoreSourcesProfiles1dReadsBack) {
     if (rsource != 0) al_end_action(rsource);
     al_end_action(rop);
     al_close_pulse(pctx, CLOSE_PULSE);
+    al_end_action(pctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(

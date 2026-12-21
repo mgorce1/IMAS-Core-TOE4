@@ -314,7 +314,10 @@ protected:
         ASSERT_TRUE(seed_signal(pctx_));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     double slice_read(double time, int interp) {
@@ -381,7 +384,10 @@ public:
         AL_EXPECT_OK(al_end_action(op));
     }
     ~SlicedSignal() {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     // The values written for time sample k (0 or 1).
@@ -522,7 +528,10 @@ protected:
         AL_ASSERT_OK(al_end_action(op));
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     // Slice-read the AoS; returns its reported size and the single element.
@@ -819,7 +828,10 @@ protected:
         ASSERT_EQ(al_begin_dataentry_action(uri.c_str(), FORCE_CREATE_PULSE, &pctx_).code, 0);
     }
     void TearDown() override {
-        if (pctx_ >= 0) al_close_pulse(pctx_, CLOSE_PULSE);
+        if (pctx_ >= 0) {
+            al_close_pulse(pctx_, CLOSE_PULSE);
+            al_end_action(pctx_);
+        }
     }
 
     // GLOBAL write of homogeneous_time plus, when ht == 1, the root timebase
