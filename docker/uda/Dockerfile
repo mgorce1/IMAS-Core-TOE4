@@ -129,4 +129,8 @@ RUN git clone --branch "${UDA_PLUGINS_VERSION}" --depth 1 \
 COPY run.sh /usr/local/bin/uda-run.sh
 RUN chmod +x /usr/local/bin/uda-run.sh
 
+# The workspace is bind-mounted from another user while the container runs as
+# root: without this, git refuses it and `git describe` gives version 0.0.0.
+RUN git config --system --add safe.directory /workspace
+
 WORKDIR /workspace

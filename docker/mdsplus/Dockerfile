@@ -55,4 +55,8 @@ ENV PATH="${MDSPLUS_DIR}/bin:${PATH}"
 ENV LD_LIBRARY_PATH="${MDSPLUS_DIR}/lib:${LD_LIBRARY_PATH}"
 ENV CLASSPATH="${MDSPLUS_DIR}/java/classes/jTraverser.jar"
 
+# The workspace is bind-mounted from another user while the container runs as
+# root: without this, git refuses it and `git describe` gives version 0.0.0.
+RUN git config --system --add safe.directory /workspace
+
 WORKDIR /workspace
