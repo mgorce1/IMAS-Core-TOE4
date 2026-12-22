@@ -38,6 +38,7 @@
 
 #include <complex>
 #include <filesystem>
+#include <ostream>
 #include <set>
 #include <string>
 #include <utility>
@@ -61,6 +62,10 @@ struct UdaCell {
     const char*         divergence_reason;
     const char*         known_defect_reason;
 };
+
+inline void PrintTo(const UdaCell& c, std::ostream* os) {
+    *os << al_contract::real_dd::case_name(*c.entry);
+}
 
 // UDA-specific verdicts keyed by (dtype, rank). Distinct from MDSplus's:
 // the two backends diverge for different reasons on the same cell.
