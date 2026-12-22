@@ -29,6 +29,51 @@ one verb and delegates all cmake/ctest flags to these same presets:
 | Contract suite | `tests/contract/` | GoogleTest + CTest | Pins the behavior of the public C ABI (`al_lowlevel.h` + `al_const.h`) capability by capability. The coverage ledger is [`tests/contract/TRACEABILITY.md`](contract/TRACEABILITY.md). |
 | Python binding tests | `python/tests/` | pytest | Bindings-level checks (import, exceptions, `imasdef` constants, HDF5 permissions). |
 
+## Scope
+
+What the contract suite exercises, in short. A known defect has a `DISABLED_`
+test that holds the correct behavior; [TRACEABILITY.md](contract/TRACEABILITY.md)
+lists these tests, with the row-by-row coverage.
+
+- **Backends.** Memory, ASCII and Flexbuffers are always built and HDF5 is
+  built by default; the blocking and sanitizer legs run all four on Linux.
+  Flexbuffers is a serializer, not a pulse store: the suite checks that a write
+  followed by a read in the same session is refused. MDSplus and UDA are
+  compile-guarded tiers, run in informational legs.
+- **Data types and ranks.** `RoundTripMatrix` covers the four datatypes of the
+  C ABI (CHAR, INTEGER, DOUBLE, COMPLEX) from scalar to 7-D (`MAXDIM`) through
+  GLOBAL_OP. Memory returns every cell. HDF5 and ASCII refuse CHAR above 2-D,
+  and four cells are known defects: the HDF5 CHAR scalar, and ASCII INTEGER,
+  DOUBLE and COMPLEX at 7-D.
+- **Time-dependent access**, on INTEGER, DOUBLE and COMPLEX signals at ranks 1
+  and 3. SLICE_OP on HDF5 and Memory: CLOSEST and PREVIOUS on every type,
+  LINEAR on DOUBLE, and on COMPLEX for Memory only. put_slice after a GLOBAL
+  put, on HDF5 and Memory. TIMERANGE_OP on HDF5, the only default backend that
+  grants it: windows on every type (one starting after the first sample at
+  rank 1 only), resampling on DOUBLE. On HDF5, COMPLEX LINEAR slices, the later
+  window at rank 3 and INTEGER and COMPLEX resampling are known defects.
+- **Arrays of structures**, on HDF5, Memory and ASCII. The four topologies
+  (static and dynamic at top level, each nested in the other) through
+  GLOBAL_OP; ASCII passes only because the test first reads the leaf stored
+  right before the AoS. Coarse data, where some elements lack some leaves,
+  through GLOBAL_OP, and through SLICE_OP on HDF5 and Memory, with known
+  defects on HDF5 COMPLEX scalars, on LINEAR slices and on most put_slices
+  that skip a leaf.
+- **Paths and Data Dictionary.** HDF5, Memory, ASCII and Flexbuffers treat DD
+  paths as opaque strings, so most tests write synthetic paths and need no DD
+  file. MDSplus and UDA resolve paths against a DD: `MdsplusRealPathMatrix` and
+  `UdaRealPathMatrix` take one real path per datatype and rank from
+  `contract/real_dd_path_catalog.h`, where DD 4.1.1 has such a field, and skip
+  a few of them with a reason. The UDA one only reads, from data seeded through
+  HDF5. The
+  catalog, the reduced `equilibrium` seed (`fixtures/equilibrium_seed.h`) and
+  `RealDynamicInStaticAos` are written against DD 4.1.1. The MDSplus CI leg and
+  the UDA image pin that version (the image also ships DD 3.42.0 for its
+  runtime DD loading tests); a local `mdsplus` configure pins it only with
+  `-DDD_VERSION=4.1.1`.
+- **Not in the suite.** Performance benchmarks, and full physics IDSs: tests
+  that follow the DD write reduced structures or single leaves.
+
 ## Test tiers (CTest labels)
 
 Every contract test carries exactly one tier, assigned post-discovery by
