@@ -691,8 +691,8 @@ TEST_F(UdaSliceAndTimeRange, SliceReadThroughReopen) {
 // `uda_utilities.hpp`'s `InterpMode` convertor's default case, throwing
 // `std::runtime_error("unknown interp mode: <garbage int>")`, surfaced
 // through the C ABI as `al_plugin_read_data: unknown interp mode: ...`. Pinned
-// as a pair: correct-contract (DISABLED_) + current-behavior tripwire, sharing
-// one read attempt (mirrors UdaAosKnownDefects above).
+// by a correct-contract (DISABLED_) test alone: the member is indeterminate, so
+// it may also hold a valid mode, and a tripwire would then go red with no fix.
 // ===========================================================================
 al_status_t timerange_read_without_resampling_via_uda(
     UdaSliceAndTimeRange* fixture, void** buf, int* size) {
@@ -730,26 +730,6 @@ TEST_F(UdaSliceAndTimeRange, DISABLED_TimeRangeReadWithoutResamplingThroughReope
     EXPECT_EQ(static_cast<double*>(buf)[0], kUdaTimeV0);
     EXPECT_EQ(static_cast<double*>(buf)[1], kUdaTimeV1);
     free(buf);
-}
-
-// CURRENT-BEHAVIOR tripwire: today's read fails with the uninitialized-
-// interpmode-derived "unknown interp mode" exception every time. When fixed,
-// this test goes red, forcing whoever fixed it to enable the correct-
-// contract test above.
-TEST_F(UdaSliceAndTimeRange, TimeRangeReadWithoutResamplingCurrentlyFailsWithUnknownInterpMode) {
-    void* buf          = nullptr;
-    int   size[MAXDIM] = {0};
-    al_status_t s = timerange_read_without_resampling_via_uda(this, &buf, size);
-    free(buf);
-    EXPECT_NE(s.code, 0)
-        << "a UDA time-range read now succeeds -- enable UdaSliceAndTimeRange."
-           "DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds "
-           "(OperationContext's TIMERANGE_OP constructor, src/al_context.cpp, "
-           "now initializes the base interpmode member)";
-    EXPECT_NE(std::string(s.message).find("unknown interp mode"),
-              std::string::npos)
-        << "expected the documented uninitialized-interpmode failure signature, "
-           "got a different error instead: " << s.message;
 }
 
 }  // namespace

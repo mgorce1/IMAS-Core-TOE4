@@ -652,8 +652,8 @@ adds the real-DD-path datatype × rank breadth matrix (Part 4's curated set,
 reused as-is, adapted to the seed(HDF5)-then-reopen(UDA) shape); `test_uda_
 breadth.cpp` adds AOS traversal, occurrences, `list_filled_paths`, pulse
 open-mode/error-behavior parity, and slice/time-range reads. Two genuine new
-defects were discovered and pinned (xfail, correct-contract + tripwire),
-not fixed — both explained in full below.
+defects were discovered and pinned (xfail, correct-contract, plus a tripwire
+where today's behavior is stable), not fixed — both explained in full below.
 
 ## Real-DD-path datatype × rank breadth (reusing Part 4's set)
 
@@ -822,9 +822,9 @@ the lifecycle cases drive the remote UDA URI directly through the C ABI.
   throwing `std::runtime_error("unknown interp mode: <garbage int>")`,
   surfaced through the C ABI as `al_plugin_read_data: unknown interp mode:
   ...`. Pinned: `UdaSliceAndTimeRange.
-  DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds` + tripwire
-  `UdaSliceAndTimeRange.
-  TimeRangeReadWithoutResamplingCurrentlyFailsWithUnknownInterpMode`.
+  DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds`, with no
+  tripwire: the member is indeterminate, so it may also hold a valid mode and
+  let the read through.
 
 | Cluster / Capability | Test(s) | Status |
 |---|---|---|
@@ -838,7 +838,7 @@ the lifecycle cases drive the remote UDA URI directly through the C ABI.
 | Reading an unwritten leaf on a seeded IDS returns the HDF5 absent-scalar sentinel — transparent parity with the local HDF5 backend's own contract, not UDA-specific | `UdaBreadthTest.ReadOfUnwrittenLeafOnSeededIdsReturnsHdf5AbsentSentinel` | covered |
 | Reading a never-written IDS fails cleanly | `UdaBreadthTest.ReadFailsForNeverWrittenIds` | covered |
 | Slice read (`CLOSEST_INTERP`) on a real DD dynamic top-level leaf round-trips correctly through UDA remote mode | `UdaSliceAndTimeRange.SliceReadThroughReopen` | covered |
-| ↳ time-range read (no resampling) fails with an "unknown interp mode" exception — `OperationContext`'s TIMERANGE_OP constructor never initializes the base `interpmode` member, only observable because UDA's remote directive-builder reads it unconditionally | `UdaSliceAndTimeRange.DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds` + tripwire `UdaSliceAndTimeRange.TimeRangeReadWithoutResamplingCurrentlyFailsWithUnknownInterpMode` | **xfail** |
+| ↳ time-range read (no resampling) fails with an "unknown interp mode" exception — `OperationContext`'s TIMERANGE_OP constructor never initializes the base `interpmode` member, only observable because UDA's remote directive-builder reads it unconditionally | `UdaSliceAndTimeRange.DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds` (no tripwire: the failure depends on an indeterminate value) | **xfail** |
 
 ## UDA-unique surface: cache modes, runtime DD loading, datapath, capability negotiation, fetch mode, write/delete pins
 
