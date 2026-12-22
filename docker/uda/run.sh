@@ -141,8 +141,10 @@ if [ "${AL_UDA_DEDICATED_CI:-0}" = "1" ]; then
   total=${total:-0}
   skipped=${skipped:-0}
   disabled=${disabled:-0}
-  executed=$((total - skipped - disabled))
-  echo "Dedicated-CI check: ${total} UDA tests selected, ${skipped} skipped, ${disabled} disabled, ${executed} executed."
+  # The catalog check passes without a server: it proves nothing about the stack.
+  hermetic=$(grep -c '<testcase name="UdaRealPathCatalog\..*status="run"' "${results}" || true)
+  executed=$((total - skipped - disabled - hermetic))
+  echo "Dedicated-CI check: ${total} UDA tests selected, ${skipped} skipped, ${disabled} disabled, ${executed} executed against the server."
   if [ "${executed}" -le 0 ]; then
     echo "FATAL: dedicated UDA tier executed zero tests (all skipped or none selected) — the reference stack verified nothing."
     exit 1
