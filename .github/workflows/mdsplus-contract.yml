@@ -15,8 +15,9 @@ name: MDSplus contract suite (non-blocking)
 #   1. the toolchain image (docker/mdsplus/Dockerfile) — keyed on its hash.
 #      A miss means re-running the MDSplus/Java/DD-toolchain package install.
 #   2. the baked DD model tree (build-mdsplus/) — keyed on the DD version
-#      plus the model-build inputs (ALBuildDataDictionary.cmake,
-#      models/mdsplus/CMakeLists.txt). A hit restores the whole configured
+#      plus the configure inputs (ALBuildDataDictionary.cmake,
+#      models/mdsplus/CMakeLists.txt, CMakePresets.json and the toolchain
+#      Dockerfile). A hit restores the whole configured
 #      build directory (including the generated ids.xml and the model-tree
 #      files under build-mdsplus/models/mdsplus), so the configure step is
 #      skipped entirely on a hit — CMake's own dependency tracking then only
@@ -62,12 +63,12 @@ jobs:
         if: steps.cache-image.outputs.cache-hit == 'true'
         run: docker load -i /tmp/mdsplus-image.tar
 
-      - name: Cache baked DD model tree (layer 2 — keyed on DD version + model-build inputs)
+      - name: Cache baked DD model tree (layer 2 — keyed on DD version + configure inputs)
         id: cache-model
         uses: actions/cache@v6
         with:
           path: build-mdsplus
-          key: mdsplus-model-${{ env.DD_VERSION }}-${{ hashFiles('common/cmake/ALBuildDataDictionary.cmake', 'models/mdsplus/CMakeLists.txt') }}
+          key: mdsplus-model-${{ env.DD_VERSION }}-${{ hashFiles('common/cmake/ALBuildDataDictionary.cmake', 'models/mdsplus/CMakeLists.txt', 'CMakePresets.json', 'docker/mdsplus/Dockerfile') }}
 
       - name: Configure (bakes the DD model tree on a cache miss)
         # The `mdsplus` preset (CMakePresets.json) carries the backend/model/

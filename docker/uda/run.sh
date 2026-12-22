@@ -132,14 +132,19 @@ if [ "${AL_UDA_DEDICATED_CI:-0}" = "1" ]; then
   ctest -L uda --output-on-failure --output-junit "${results}"
   # CTest writes the <testsuite> attributes one per line — flatten the file
   # before extracting them, and take only the suite header (the <testcase>
-  # elements carry no tests=/skipped= attributes).
+  # elements carry no tests=/skipped= attributes). tests= also counts the
+  # DISABLED_ tests, which never run.
   suite_header=$(tr '\n\t' '  ' < "${results}" | grep -o '<testsuite [^>]*>' | head -1)
   total=$(printf '%s' "${suite_header}" | grep -o 'tests="[0-9]*"' | head -1 | grep -o '[0-9]*')
   skipped=$(printf '%s' "${suite_header}" | grep -o 'skipped="[0-9]*"' | head -1 | grep -o '[0-9]*')
+  disabled=$(printf '%s' "${suite_header}" | grep -o 'disabled="[0-9]*"' | head -1 | grep -o '[0-9]*')
   total=${total:-0}
   skipped=${skipped:-0}
-  executed=$((total - skipped))
-  echo "Dedicated-CI check: ${total} UDA tests selected, ${skipped} skipped, ${executed} executed."
+  disabled=${disabled:-0}
+  # The catalog check passes without a server: it proves nothing about the stack.
+  hermetic=$(grep -c '<testcase name="UdaRealPathCatalog\..*status="run"' "${results}" || true)
+  executed=$((total - skipped - disabled - hermetic))
+  echo "Dedicated-CI check: ${total} UDA tests selected, ${skipped} skipped, ${disabled} disabled, ${executed} executed against the server."
   if [ "${executed}" -le 0 ]; then
     echo "FATAL: dedicated UDA tier executed zero tests (all skipped or none selected) — the reference stack verified nothing."
     exit 1
