@@ -48,10 +48,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Cap'n Proto's Ubuntu 24.04 CMake config has a broken WITH_LIBATOMIC guard
-# (ukaea/uda .github/workflows/cmake.yml patches the same file; the arm64 path
-# is aarch64-linux-gnu). Harmless no-op if the line is ever fixed upstream.
+# (ukaea/uda .github/workflows/cmake.yml patches the same file; the glob covers
+# arm64 and amd64). Harmless no-op if the line is ever fixed upstream.
 RUN sed -i 's/if (yes)  # WITH_LIBATOMIC/if (no)  # WITH_LIBATOMIC/' \
-      /usr/lib/aarch64-linux-gnu/cmake/CapnProto/CapnProtoConfig.cmake || true
+      /usr/lib/*-linux-gnu/cmake/CapnProto/CapnProtoConfig.cmake
 
 # --- UDA server (ukaea/uda, pinned) ----------------------------------------
 # Full build (CLIENT_ONLY=OFF) so we get both the uda-cpp client the IMAS-Core
