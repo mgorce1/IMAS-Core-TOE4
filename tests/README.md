@@ -110,6 +110,138 @@ The suite encodes its own status vocabulary (full definitions in the
   shape doesn't transfer to that backend) or an unconfigured optional backend
   (e.g. `MDSPLUS_MODELS_PATH` / `UDA_HOST` unset). The skip message says which.
 
+## Adding a test case
+
+Every contract test lives in the single `contract_tests` binary and calls only
+the public C ABI, through the helpers of `contract/al_contract.h`. To find the
+file that holds a suite, search its name in `tests/contract/`. The sections
+below name an existing test to copy for each kind of case.
+
+### Rules for every case
+
+- **File.** Add the case next to its suite. A new `.cpp` file must also be
+  listed in `add_executable(contract_tests ...)` in `contract/CMakeLists.txt`;
+  if it is not, it is never compiled and nothing warns you.
+- **Name.** Use `Suite.Case` in PascalCase. A parametrized suite passes a name
+  generator to
+  [`INSTANTIATE_TEST_SUITE_P`](https://google.github.io/googletest/advanced.html#specifying-names-for-value-parameterized-test-parameters).
+  A struct used as a parameter also needs a
+  [`PrintTo`](https://google.github.io/googletest/advanced.html#teaching-googletest-how-to-print-your-values)
+  in its own namespace: CTest puts the
+  [printed value](https://cmake.org/cmake/help/latest/module/GoogleTest.html#command:gtest_discover_tests)
+  in the test name, and without `PrintTo` that is a byte dump.
+- **Label.** The tier comes from the name (`contract/assign_contract_labels.cmake.in`).
+  `Memory` anywhere in the name gives `unit`, and so does a suite name starting
+  with `KnownDefects` or `Plugin`: avoid them for a test that writes to disk.
+  Anything no pattern matches is `integration`, so a new suite that needs no
+  disk wants a pattern. So does a new MDSplus or UDA suite. For an MDSplus entry
+  in a shared suite, only a suffix that is exactly `/Mdsplus` is recognized:
+  `/(Mdsplus, 1)` would land in `integration`.
+- **Contexts.** Call `al_end_action` on every context you open, including the
+  pulse context after `al_close_pulse`. A missing call passes the `tests`
+  preset and fails `sanitize` with a leak. The exception is a Memory pulse
+  opened twice: its contexts share one state, and releasing both frees it twice.
+  Copy `DataEntryModes.OpenPulseSucceedsOncePresent`, which leaves them open
+  and runs in `sanitize-known-leaks`.
+- **Ledger.** Search [TRACEABILITY.md](contract/TRACEABILITY.md) for the suite
+  name and update its row, or add one. Update "Scope" above if the case changes
+  what it says.
+
+Then build and check, from the repository root:
+
+```sh
+cmake --preset tests && cmake --build --preset tests
+ctest --test-dir build -N -R 'Suite\.Case'     # look for your instance in the list
+ctest --preset tests                           # CI also runs tests-debug
+tests/contract/check_label_partition.sh build/tests/contract
+cmake --preset sanitize && cmake --build --preset sanitize && ctest --preset sanitize   # Linux
+```
+
+Filter CTest on `Suite.Case` only. Depending on the CMake version, the instance
+GoogleTest calls `HDF5_Rank2` is `(HDF5, 2)` in CTest, and `ctest -R Rank2` then
+selects nothing and still succeeds.
+
+If `sanitize` reports a leak that comes from libal and not from the test, first
+try a narrow entry in `contract/sanitizer_suppressions.txt`, whose header gives
+the rules. If none can isolate the leak, add the case to the list of cells that
+the `sanitize` (exclude) and `sanitize-known-leaks` (include) presets both carry
+in `CMakePresets.json`, keep the two lists identical, and run
+`ctest --preset sanitize-known-leaks`. The regex matches CTest names, whose
+parameter suffix changes with the CMake version.
+
+### A data type or a rank
+
+`RoundTripMatrix` already covers every datatype of the C ABI at every rank up
+to `MAXDIM`. The matrices to extend are `SliceTypeMatrix`, `PutSliceMatrix` and
+`TimeRangeTypeMatrix`, in `contract/test_capability_gated.cpp`.
+
+- **Rank**: add it to `::testing::Values(1, 3)`, *and* check the shape the
+  fixture derives from it, in `block_shape()` or `check()`. Where that is `{}`
+  for rank 1 and `{2, 3}` for anything else, a rank 2 added to the list alone
+  silently tests rank 3. `al_contract::shape_for_rank(rank - 1)` gives the same
+  shapes for ranks 1 and 3 and works for any rank from 1 up; it leaves
+  out the last dimension, which is time.
+- **Type**: add a `TEST_P` that calls `check<T>()`, like `PutSliceMatrix.Double`.
+  In the other two matrices `check` takes a flag for LINEAR or resampling. Only
+  CHAR is missing today, and HDF5 refuses it above 2-D, so its rank 3 cell needs
+  a refusal, not a round trip.
+
+### A backend in an existing suite
+
+The `INSTANTIATE_TEST_SUITE_P` of the suite names its backend list, inline (as
+for `RoundTrip`) or an array at file scope. Search the file for the array first:
+one list can feed several suites, and the new entry lands in all of them.
+`kSliceBackends` in `test_capability_gated.cpp` feeds five, and
+`test_sparsity.cpp` has another array of the same name. Add the entry at the
+end, since some tests index these arrays.
+
+Set the fields to what the backend really does: `on_disk` when it needs a pulse
+directory, then the capability fields (`slice`, `timerange` and `listpaths` in
+`CapBackend`, `expect` in `AosBackendCase`). Check that the test body reads
+them: only `CapabilityMatrix` reads those of `CapBackend`, and
+`AosTopologyMatrix` ignores `expect`.
+
+When the backend cannot do the operation, assert the refusal, as
+`CapabilityMatrix` does. Use `GTEST_SKIP()` with a reason only when the test
+shape does not apply to that backend or a known defect covers the cell, as
+`AosMatrix` does. An MDSplus entry goes under `#ifdef AL_CONTRACT_HAVE_MDSPLUS`,
+and the test calls `AL_CONTRACT_SKIP_IF_MDSPLUS_UNCONFIGURED()` for it; see
+`RealDynamicInStaticAos`.
+
+### An AoS topology
+
+Add an entry to `kAosTopologies` in `contract/test_structured_data.cpp`: a name,
+the timebase of the outer AoS and that of the inner one (`nullptr` for no inner
+AoS). An empty timebase makes an AoS static; `"outer/time"` or `"inner/time"`
+makes it dynamic. `AosTopologyMatrix` then runs it on HDF5, Memory and ASCII.
+It handles two levels; a deeper nesting needs its own test.
+
+### A known defect
+
+Write two tests, like `AosKnownDefects.DISABLED_AsciiAosReadReportsWrittenSize`
+and `AosKnownDefects.AsciiAosReadCurrentlyReportsZero`:
+
+1. a `DISABLED_` test that asserts the correct behavior. See it fail once, with
+   [`--gtest_also_run_disabled_tests`](https://google.github.io/googletest/advanced.html#temporarily-enabling-disabled-tests)
+   and a filter, because other disabled tests crash the process:
+   `build/tests/contract/contract_tests --gtest_also_run_disabled_tests --gtest_filter='Suite.DISABLED_Case'`.
+   A memory error may show only in the `sanitize` build (`build-san/`);
+2. a tripwire, with `Currently` in its name, that asserts today's behavior and
+   whose failure message names the `DISABLED_` test to enable.
+
+If the defect crashes, make the tripwire a death test in a suite whose name ends
+in `Death`, which `sanitize` leaves out (see `RoundTripKnownDefectsDeath`, whose
+`CurrentlyCorrupts` cases also accept a run that survives). If today's behavior
+is undefined and gives nothing stable to assert, write only the `DISABLED_`
+test. If the defect hits a cell of a matrix, skip that cell with a message that
+names the pair.
+
+In TRACEABILITY.md, add an **xfail** row under the capability and a row in the
+"xfail bookkeeping" table, and update the number of xfails, which is written out
+both there and in "Coverage status". A defect without a tripwire goes in the
+text above that table instead, and has its own count. An MDSplus or UDA defect
+goes in Part 4 or Part 5, whose progress summary counts it.
+
 ## CI legs
 
 | Workflow | Preset(s) | Gate |
