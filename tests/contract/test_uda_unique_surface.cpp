@@ -925,7 +925,7 @@ TEST_F(UdaUniqueSurfaceTest,
 // operations."). This is deliberately scoped to the *capability* boundary
 // only -- the subsequent read on this
 // same call already has its own pinned defect
-// (UdaSliceAndTimeRange.TimeRangeReadWithoutResamplingCurrentlyFailsWithUnknownInterpMode,
+// (UdaSliceAndTimeRange.DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds,
 // test_uda_breadth.cpp), which is a separate, uninitialized-interpmode bug
 // unrelated to capability negotiation.
 // ===========================================================================

@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 using al_contract::BackendCase;
 using al_contract::PulseId;
@@ -118,7 +119,9 @@ TEST_P(DataEntryModes, ForceOpenPulseCreatesWhenAbsent) {
 }
 
 TEST_P(DataEntryModes, OpenPulseSucceedsOncePresent) {
-    const std::string u = uri();
+    // On ASCII the pulse is only a directory: leave FORCE_CREATE_PULSE to make
+    // it, or OPEN_PULSE would succeed whatever FORCE_CREATE_PULSE did.
+    const std::string u = uri(/*precreate_tree=*/GetParam().id != ASCII_BACKEND);
     ASSERT_FALSE(u.empty());
     int pctx = -1;
     AL_ASSERT_OK(al_begin_dataentry_action(u.c_str(), FORCE_CREATE_PULSE, &pctx));
@@ -401,9 +404,11 @@ TEST(GetBackendIdKnownDefects, WrongContextTypeCurrentlySucceedsViaUnsafeCast) {
 // in closePulse (verified by reading HDF5Reader/Writer::closePulse,
 // AsciiBackend::closePulse, and MemoryBackend::closePulse, none of which
 // reference their mode parameter) — ERASE_PULSE behaves exactly like
-// CLOSE_PULSE. The oracle here is backend-agnostic and avoids hard-coding any
-// on-disk path convention: after ERASE_PULSE, a plain (non-FORCE) OPEN_PULSE
-// on the same URI is the documented signal that the pulse is gone.
+// CLOSE_PULSE. The oracle here avoids hard-coding any on-disk path convention:
+// after ERASE_PULSE, a plain (non-FORCE) OPEN_PULSE on the same URI is the
+// documented signal that the pulse is gone. ASCII's OPEN_PULSE only checks
+// that the directory exists, so there the written leaf must also read back for
+// the pulse to count as still open.
 bool erase_then_plain_open_succeeds(const BackendCase& b,
                                     al_contract::TempBase& base,
                                     const PulseId& pulse) {
@@ -419,6 +424,18 @@ bool erase_then_plain_open_succeeds(const BackendCase& b,
 
     int pctx2 = -1;
     al_status_t s = al_begin_dataentry_action(u.c_str(), OPEN_PULSE, &pctx2);
+    bool survives = s.code == 0;
+    if (survives && b.id == ASCII_BACKEND) {
+        std::vector<int> shape;
+        std::vector<double> data;
+        int rop = -1;
+        survives = al_begin_global_action(pctx2, kIds, "", READ_OP, &rop).code == 0;
+        if (survives) {
+            survives = al_contract::read_data<double>(rop, "leaf", 0, &shape, &data).code == 0 &&
+                       data == std::vector<double>{11.0};
+            al_end_action(rop);
+        }
+    }
     if (s.code == 0) al_close_pulse(pctx2, CLOSE_PULSE);
     // Both contexts share one Memory pulse state, which ~MemoryBackend deletes
     // whatever its reference count: releasing both would be a double delete.
@@ -426,7 +443,7 @@ bool erase_then_plain_open_succeeds(const BackendCase& b,
         if (s.code == 0) al_end_action(pctx2);
         al_end_action(pctx);
     }
-    return s.code == 0;
+    return survives;
 }
 
 class ErasePulseKnownDefects : public ::testing::Test {

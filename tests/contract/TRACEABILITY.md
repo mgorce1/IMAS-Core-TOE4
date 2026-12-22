@@ -100,7 +100,7 @@ bookkeeping). The last rows to close were:
 | `al_begin_dataentry_action` opens a data entry from a URI | `al_lowlevel.h` | ✓ (Memory) | ✓ (HDF5, ASCII) | `FORCE_CREATE_PULSE` asserted OK in every suite. `OPEN_PULSE` fails when absent / `FORCE_OPEN_PULSE` creates when absent / `OPEN_PULSE` succeeds once present / `CREATE_PULSE` refuses an existing pulse (HDF5, Memory): `Backends/DataEntryModes.*`. MDSplus: joined too — see Part 4. UDA: all four modes now have the same lifecycle verdict (`UdaBreadthTest.{OpenPulse*,ForceOpenPulse*,CreatePulse*,ForceCreatePulse*}`) — see Part 5 | covered |
 | ↳ ASCII's `CREATE_PULSE` has no existence guard — **silently overwrites/truncates an existing pulse** instead of refusing it | `AsciiBackend::openPulse` | ✓ | — | `ModeKnownDefects.DISABLED_AsciiCreatePulseFailsWhenAlreadyExists` + tripwire `ModeKnownDefects.AsciiCreatePulseCurrentlyOverwritesSilently` | **xfail** |
 | `al_close_pulse` closes (`CLOSE_PULSE`) / erases (`ERASE_PULSE`) | `al_lowlevel.h` | ✓ (Memory) | ✓ (HDF5, ASCII) | `CLOSE_PULSE` asserted `code==0` in every suite. UDA: `CLOSE_PULSE` retains an openable remote pulse; read-bearing sessions separately leak a server-side handle through a URI mismatch — see Part 5 | covered (indirect) |
-| ↳ `ERASE_PULSE` is not implemented by any always-on backend — **behaves identically to `CLOSE_PULSE`** (none of HDF5/ASCII/Memory's `closePulse` reference their `mode` parameter); a later plain `OPEN_PULSE` on the "erased" pulse still succeeds | `closePulse` in `HDF5Reader`/`HDF5Writer`, `AsciiBackend`, `MemoryBackend` | ✓ (Memory) | ✓ (HDF5, ASCII) | `ErasePulseKnownDefects.DISABLED_{Hdf5,Ascii,Memory}EraseMakesPulseUnopenable` + tripwires `ErasePulseKnownDefects.{Hdf5,Ascii,Memory}EraseCurrentlyLeavesPulseOpenable`. UDA carries the same defect across the remote boundary: `UdaBreadthTest.DISABLED_ErasePulseMakesRemotePulseUnopenable` + tripwire `UdaBreadthTest.ErasePulseCurrentlyLeavesRemotePulseOpenable` (Part 5) | **xfail** |
+| ↳ `ERASE_PULSE` is not implemented by any always-on backend — **behaves identically to `CLOSE_PULSE`** (none of HDF5/ASCII/Memory's `closePulse` reference their `mode` parameter); a later plain `OPEN_PULSE` on the "erased" pulse still succeeds (and on ASCII, whose `OPEN_PULSE` only checks the directory, the data still reads back) | `closePulse` in `HDF5Reader`/`HDF5Writer`, `AsciiBackend`, `MemoryBackend` | ✓ (Memory) | ✓ (HDF5, ASCII) | `ErasePulseKnownDefects.DISABLED_{Hdf5,Ascii,Memory}EraseMakesPulseUnopenable` + tripwires `ErasePulseKnownDefects.{Hdf5,Ascii,Memory}EraseCurrentlyLeavesPulseOpenable`. UDA carries the same defect across the remote boundary: `UdaBreadthTest.DISABLED_ErasePulseMakesRemotePulseUnopenable` + tripwire `UdaBreadthTest.ErasePulseCurrentlyLeavesRemotePulseOpenable` (Part 5) | **xfail** |
 | `al_context_info` describes a context (pulse/operation/arraystruct); **caller frees `*info`** (verified `malloc`-based) | `al_lowlevel.h` | ✓ | ✓ | `ContextInfo.{NullContextReturnsLiteralString, PulseContextDescribesItsUri, OperationContextDescribesDataobjectAndAccessmode, ArraystructContextDescribesPathAndIndex}` (frees via `free()`) | covered |
 | `al_get_backendID` returns the active `BACKEND` for a context | `al_lowlevel.h` | — | ✓ | `GetBackendId.ReturnsTheBackendUsedToOpen` (HDF5 only) | covered |
 | ↳ no context-type check — a non-pulse context is `static_cast` (not `dynamic_cast`) to `DataEntryContext*` with no validation, so it **silently "succeeds" with an undefined-behavior value** instead of erroring (confirmed empirically: it does not crash) | `al_get_backendID` (`al_lowlevel.cpp`) | — | ✓ | `GetBackendIdKnownDefects.DISABLED_WrongContextTypeReturnsError` + tripwire `GetBackendIdKnownDefects.WrongContextTypeCurrentlySucceedsViaUnsafeCast` (HDF5 only) | **xfail** |
@@ -699,8 +699,8 @@ adds the real-DD-path datatype × rank breadth matrix (Part 4's curated set,
 reused as-is, adapted to the seed(HDF5)-then-reopen(UDA) shape); `test_uda_
 breadth.cpp` adds AOS traversal, occurrences, `list_filled_paths`, pulse
 open-mode/error-behavior parity, and slice/time-range reads. Two genuine new
-defects were discovered and pinned (xfail, correct-contract + tripwire),
-not fixed — both explained in full below.
+defects were discovered and pinned (xfail, correct-contract, plus a tripwire
+where today's behavior is stable), not fixed — both explained in full below.
 
 ## Real-DD-path datatype × rank breadth (reusing Part 4's set)
 
@@ -869,9 +869,9 @@ the lifecycle cases drive the remote UDA URI directly through the C ABI.
   throwing `std::runtime_error("unknown interp mode: <garbage int>")`,
   surfaced through the C ABI as `al_plugin_read_data: unknown interp mode:
   ...`. Pinned: `UdaSliceAndTimeRange.
-  DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds` + tripwire
-  `UdaSliceAndTimeRange.
-  TimeRangeReadWithoutResamplingCurrentlyFailsWithUnknownInterpMode`.
+  DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds`, with no
+  tripwire: the member is indeterminate, so it may also hold a valid mode and
+  let the read through.
 
 | Cluster / Capability | Test(s) | Status |
 |---|---|---|
@@ -885,7 +885,7 @@ the lifecycle cases drive the remote UDA URI directly through the C ABI.
 | Reading an unwritten leaf on a seeded IDS returns the HDF5 absent-scalar sentinel — transparent parity with the local HDF5 backend's own contract, not UDA-specific | `UdaBreadthTest.ReadOfUnwrittenLeafOnSeededIdsReturnsHdf5AbsentSentinel` | covered |
 | Reading a never-written IDS fails cleanly | `UdaBreadthTest.ReadFailsForNeverWrittenIds` | covered |
 | Slice read (`CLOSEST_INTERP`) on a real DD dynamic top-level leaf round-trips correctly through UDA remote mode | `UdaSliceAndTimeRange.SliceReadThroughReopen` | covered |
-| ↳ time-range read (no resampling) fails with an "unknown interp mode" exception — `OperationContext`'s TIMERANGE_OP constructor never initializes the base `interpmode` member, only observable because UDA's remote directive-builder reads it unconditionally | `UdaSliceAndTimeRange.DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds` + tripwire `UdaSliceAndTimeRange.TimeRangeReadWithoutResamplingCurrentlyFailsWithUnknownInterpMode` | **xfail** |
+| ↳ time-range read (no resampling) fails with an "unknown interp mode" exception — `OperationContext`'s TIMERANGE_OP constructor never initializes the base `interpmode` member, only observable because UDA's remote directive-builder reads it unconditionally | `UdaSliceAndTimeRange.DISABLED_TimeRangeReadWithoutResamplingThroughReopenSucceeds` (no tripwire: the failure depends on an indeterminate value) | **xfail** |
 
 ## UDA-unique surface: cache modes, runtime DD loading, datapath, capability negotiation, fetch mode, write/delete pins
 

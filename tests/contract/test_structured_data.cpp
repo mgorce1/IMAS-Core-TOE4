@@ -639,6 +639,9 @@ const BackendCase kSeedBackends[] = {
 
 TEST_P(EquilibriumSeedMatrix, RoundTripHashMatches) {
     const BackendCase b = GetParam();
+#ifdef AL_CONTRACT_HAVE_MDSPLUS
+    if (b.id == MDSPLUS_BACKEND) AL_CONTRACT_SKIP_IF_MDSPLUS_UNCONFIGURED();
+#endif
     if (b.on_disk) base_.make_legacy_tree(pulse_);
     const std::string uri = al_contract::build_uri(b.id, base_.str(), pulse_);
     ASSERT_FALSE(uri.empty());
