@@ -37,18 +37,26 @@ Status vocabulary:
 Line coverage (`gcov`/`lcov`) is a secondary signal only: a rewrite may
 restructure lines but must still satisfy every row here.
 
-Test IDs are GoogleTest `Suite.Case` names as registered in CTest; run one with
-`ctest -R <id>` or `contract_tests --gtest_filter=<id>`. Parametrized cases
-carry a `/<Backend>` (or `/<Backend>_<Type>_r<rank>`) suffix per instance.
+Test IDs are GoogleTest names, as `contract_tests --gtest_list_tests` prints
+them: `Suite.Case`, with an instantiation prefix and a parameter suffix for
+parametrized cases (`Backends/AosMatrix.NestedWriteIterateRead/HDF5`). CTest
+registers the same tests under slightly different names: it drops `DISABLED_`
+and marks the entry `(Disabled)`, and how it writes the parameter suffix depends
+on the CMake version. Select on the `Suite.Case` part, which is the same
+everywhere:
+
+- `ctest -R 'Suite\.Case'` for an enabled test;
+- `contract_tests --gtest_filter='*Suite.Case*'` for any test, with
+  `--gtest_also_run_disabled_tests` for a `DISABLED_` one.
 
 > **Note on the Unit / Integ. columns.** They classify each test by *substrate*
 > (pure lookups and Memory round trips are unit; on-disk
-> backends are integration). This taxonomy is now enforced as CTest **labels**
-> (`CMakeLists.txt`): every case carries `contract`, plus `unit` or `integration`
-> by substrate, so `ctest -L unit` runs the fast hermetic subset (no on-disk
-> backend) and `ctest -L integration` runs the on-disk tier. The label split
-> needs CMake ≥ 3.22 (`gtest_discover_tests(TEST_FILTER …)`); on the declared
-> 3.21 floor it falls back to the single `contract` label.
+> backends are integration). CTest **labels** enforce this taxonomy: every
+> always-on case carries `contract`, plus `unit` or `integration`, so
+> `ctest -L unit` runs the fast hermetic subset (no on-disk backend) and
+> `ctest -L integration` runs the on-disk tier. `assign_contract_labels.cmake.in`
+> assigns them from the test names after discovery, on every supported CMake
+> version; the MDSplus and UDA tiers carry their own label instead.
 
 ## Coverage status
 
@@ -183,7 +191,7 @@ their rows below and Part 3).
 | `al_bind_plugin` / `al_unbind_plugin` (bind registered OK; bind-unregistered throws; double-bind throws; unbind-unbound silent no-op) | `LLplugin::bindPlugin`, `LLplugin::unbindPlugin` | ✓ | — | `PluginTest.{BindRegisteredPluginSucceeds, BindUnregisteredPluginReturnsError, DoubleBindSamePathReturnsError, UnbindNeverBoundPathIsSilentNoOp}` | covered |
 | `al_bind_readback_plugins` / `al_unbind_readback_plugins` (auto-register + auto-bind from stored metadata before a get; auto-unregister after) | `AccessLayerPluginManager::bind_readback_plugins` / `unbind_readback_plugins` | ✓ | — | `ReadbackPlugins.BindReadbackPluginsAutoRegistersAndBindsFromStoredMetadata` — `test_plugin_fixture.cpp` extended to opt into readback capability for one path via `AL_CONTRACT_PLUGIN_READBACK_PATH`; the bind is confirmed indirectly (double-bind now errors) since there is no direct `al_is_plugin_bound` ABI | covered |
 | `al_is_plugin_registered` boolean query (true/false; framework-gated) | `LLplugin::isPluginRegistered` | ✓ | — | `PluginTest.{RegisterMakesPluginRegistered, IsPluginRegisteredIsFalseForNeverRegisteredName, IsPluginRegisteredWithFrameworkDisabledReturnsError}` | covered |
-| `al_setvalue_parameter_plugin` (generic typed variant) on a registered plugin | `LLplugin::setvalueParameterPlugin` | ✓ | — | `PluginTest.SetValueGenericOnRegisteredPluginSucceeds` | covered |
+| `al_setvalue_parameter_plugin` (generic typed variant) on a registered plugin | `LLplugin::setvalueParameterPlugin` | ✓ | — | `PluginTest.SetValueGenericOnRegisteredPluginReachesPlugin` | covered |
 | ↳ generic variant on an **unregistered** name must error, not crash | `LLplugin::setvalueParameterPlugin` | ✓ | — | `KnownDefects.DISABLED_SetValueGenericUnregisteredPluginReturnsError` + tripwire `KnownDefectsDeath.SetValueGenericUnregisteredPluginCurrentlyCrashes` (SIGSEGV) | **xfail** |
 | `al_setvalue_int_scalar_parameter_plugin` on a registered plugin reaches `setParameter` with the right value | `LLplugin::setvalueParameterPlugin` | ✓ | — | `PluginTest.SetValueIntScalarOnRegisteredPluginReachesPlugin` (asserts the value via the plugin's parameter log) | covered |
 | ↳ int-scalar variant on an **unregistered** name must error, not crash | `LLplugin::setvalueParameterPlugin` | ✓ | — | `KnownDefects.DISABLED_SetValueIntScalarUnregisteredPluginReturnsError` + tripwire `KnownDefectsDeath.SetValueIntScalarUnregisteredPluginCurrentlyCrashes` (SIGSEGV) | **xfail** |
